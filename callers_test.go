@@ -15,8 +15,8 @@ import (
 	"github.com/shoelfikar/payment-shared/kit/rpc"
 )
 
-// Every method lets payment-service in, up to the Unimplemented answer, and
-// refuses the other services.
+// Every method lets payment-service in, up to its own answer to an empty
+// request, and refuses the other services.
 func TestCallers(t *testing.T) {
 	services := []string{"gateway-service", "webhook-service", "payment-service", "provider-service", "notification-service"}
 	certs := t.TempDir()
@@ -24,7 +24,7 @@ func TestCallers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TLS_DIR", filepath.Join(certs, "provider-service"))
-	srv, err := newServer()
+	srv, err := newServer(&service{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,12 +44,12 @@ func TestCallers(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		want := codes.PermissionDenied
-		if service == "payment-service" {
-			want = codes.Unimplemented
-		}
 		for name, info := range srv.GetServiceInfo() {
 			for _, m := range info.Methods {
+				want := codes.PermissionDenied
+				if service == "payment-service" {
+					want = map[string]codes.Code{"SelectProvider": codes.Unavailable, "CreateTransaction": codes.OK, "FindTransactions": codes.InvalidArgument}[m.Name]
+				}
 				err := conn.Invoke(t.Context(), "/"+name+"/"+m.Name, &emptypb.Empty{}, &emptypb.Empty{})
 				if status.Code(err) != want {
 					t.Errorf("%s calls %s: got %v, want %v", service, m.Name, err, want)
