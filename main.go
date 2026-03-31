@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"log"
 	"net"
@@ -9,18 +10,69 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"google.golang.org/grpc"
+
+	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+	"github.com/shoelfikar/payment-shared/kit/db"
+	"github.com/shoelfikar/payment-shared/kit/rpc"
+	"github.com/shoelfikar/payment-shared/kit/telemetry"
 )
+
+// callers must name every method. One that is missing refuses everyone.
+var callers = rpc.Callers{
+	providerv1.ProviderService_SelectProvider_FullMethodName:    {"payment-service"},
+	providerv1.ProviderService_CreateTransaction_FullMethodName: {"payment-service"},
+	providerv1.ProviderService_FindTransactions_FullMethodName:  {"payment-service"},
+}
+
+//go:embed migrations
+var migrations embed.FS
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	l, err := net.Listen("tcp", ":8080")
+	flush, err := telemetry.Start(ctx, "provider-service")
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := serve(ctx, l); err != nil {
+	defer flush()
+	pool, err := db.Open(ctx, migrations)
+	if err != nil {
 		log.Fatal(err)
 	}
+	defer pool.Close()
+	srv, err := newServer()
+	if err != nil {
+		log.Fatal(err)
+	}
+	web, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		log.Fatal(err)
+	}
+	calls, err := net.Listen("tcp", ":9090")
+	if err != nil {
+		log.Fatal(err)
+	}
+	stopped := make(chan error, 2)
+	go func() { stopped <- serve(ctx, web) }()
+	go func() { stopped <- rpc.Serve(ctx, srv, calls) }()
+	for range cap(stopped) {
+		if err := <-stopped; err != nil {
+			log.Fatal(err)
+		}
+	}
+}
+
+// newServer returns the gRPC server. Its methods are not written yet and answer
+// Unimplemented.
+func newServer() (*grpc.Server, error) {
+	srv, err := rpc.NewServer(callers)
+	if err != nil {
+		return nil, err
+	}
+	providerv1.RegisterProviderServiceServer(srv, providerv1.UnimplementedProviderServiceServer{})
+	return srv, nil
 }
 
 // serve runs until ctx ends, then lets open requests finish.
