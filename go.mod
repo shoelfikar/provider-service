@@ -3,7 +3,7 @@ module github.com/shoelfikar/provider-service
 go 1.27.5
 
 require (
-	github.com/shoelfikar/payment-shared v0.1.1-0.20260327075630-46e1b36dc889
+	github.com/shoelfikar/payment-shared v0.2.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 )
