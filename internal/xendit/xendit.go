@@ -13,9 +13,14 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
@@ -160,6 +165,20 @@ func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Tr
 func (c *Client) send(ctx context.Context, timeout time.Duration, method, path string, body []byte) (code int, answer []byte, sent bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	// Our trace stays here. Xendit has no use for its ID.
+	name, _, _ := strings.Cut(path, "?")
+	ctx, span := otel.Tracer("provider-service").Start(ctx, "xendit "+method+" "+name, trace.WithSpanKind(trace.SpanKindClient))
+	defer func() {
+		if code != 0 {
+			span.SetAttributes(attribute.Int("http.response.status_code", code))
+		}
+		if err != nil {
+			span.SetStatus(codes.Error, err.Error())
+		} else if code >= 400 {
+			span.SetStatus(codes.Error, "")
+		}
+		span.End()
+	}()
 	// Nothing is written before there is a connection, with TLS already set up.
 	var connected atomic.Bool
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
