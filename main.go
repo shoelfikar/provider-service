@@ -14,9 +14,12 @@ import (
 	"google.golang.org/grpc"
 
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+	"github.com/shoelfikar/payment-shared/kit/config"
 	"github.com/shoelfikar/payment-shared/kit/db"
 	"github.com/shoelfikar/payment-shared/kit/rpc"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
+
+	"github.com/shoelfikar/provider-service/internal/xendit"
 )
 
 // callers must name every method. One that is missing refuses everyone.
@@ -42,7 +45,7 @@ func main() {
 		log.Fatal(err)
 	}
 	defer pool.Close()
-	srv, err := newServer()
+	srv, err := newServer(&service{xendit: xendit.New(xendit.Address, config.MustXenditSecretKey())})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -64,14 +67,12 @@ func main() {
 	}
 }
 
-// newServer returns the gRPC server. Its methods are not written yet and answer
-// Unimplemented.
-func newServer() (*grpc.Server, error) {
+func newServer(s *service) (*grpc.Server, error) {
 	srv, err := rpc.NewServer(callers)
 	if err != nil {
 		return nil, err
 	}
-	providerv1.RegisterProviderServiceServer(srv, providerv1.UnimplementedProviderServiceServer{})
+	providerv1.RegisterProviderServiceServer(srv, s)
 	return srv, nil
 }
 
