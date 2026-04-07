@@ -38,7 +38,7 @@ func TestSpans(t *testing.T) {
 				}
 				tt.handle(w, r)
 			})
-			c.CreateQRIS(t.Context(), request)
+			c.Create(t.Context(), request)
 			got := spans.Ended()
 			if len(got) != 1 || got[0].Name() != "xendit POST /v3/payment_requests" || got[0].Status().Code != tt.status {
 				t.Fatalf("spans %v", got)

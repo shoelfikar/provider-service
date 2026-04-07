@@ -27,17 +27,31 @@ const (
 	listed = `{"id":"pr-1","amount":10000,"reference_id":"ref1","status":"PENDING","actions":[],"failure_code":null,
 		"payment_method":{"type":"QR_CODE","ewallet":null,"status":"ACTIVE","qr_code":{"amount":10000,
 		"channel_properties":{"qr_string":"some-random-qr-string","expires_at":"2026-12-29T09:10:52.634884Z"}}}}`
+	createdVA = `{"payment_request_id":"pr-1","reference_id":"ref1","status":"REQUIRES_ACTION","request_amount":10000,
+		"channel_code":"BCA_VIRTUAL_ACCOUNT","channel_properties":{"display_name":"Some One","expires_at":"2026-12-29T09:10:52.634884Z"},
+		"actions":[{"type":"PRESENT_TO_CUSTOMER","descriptor":"VIRTUAL_ACCOUNT_NUMBER","value":"381659999781254"}]}`
+	listedVA = `{"id":"pr-1","amount":10000,"reference_id":"ref1","status":"PENDING","actions":[],"failure_code":null,
+		"payment_method":{"type":"VIRTUAL_ACCOUNT","ewallet":null,"status":"ACTIVE","qr_code":null,"virtual_account":{"amount":10000,"channel_code":"BCA",
+		"channel_properties":{"customer_name":"Some One","virtual_account_number":"381659999781254","expires_at":"2026-12-29T09:10:52.634884Z"}}}}`
 )
 
 var (
 	expires = time.Date(2026, 12, 29, 9, 10, 52, 0, time.UTC)
-	request = &providerv1.CreateTransactionRequest{ReferenceId: "ref1", ProviderKey: "key1", AmountIdr: 10000, ExpiresAt: timestamppb.New(expires)}
+	request = &providerv1.CreateTransactionRequest{Method: commonv1.Method_METHOD_QRIS, ReferenceId: "ref1", ProviderKey: "key1", AmountIdr: 10000, ExpiresAt: timestamppb.New(expires)}
 	pending = &providerv1.Transaction{
 		ProviderTransactionId: "pr-1", Status: providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING, AmountIdr: 10000,
 		Instruction: &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "some-random-qr-string"}},
 		ExpiresAt:   timestamppb.New(time.Date(2026, 12, 29, 9, 10, 52, 634884000, time.UTC)),
 	}
 )
+
+// va changes a QRIS request or transaction into one for a virtual account.
+func va() (*providerv1.CreateTransactionRequest, *providerv1.Transaction) {
+	r, t := proto.CloneOf(request), proto.CloneOf(pending)
+	r.Method = commonv1.Method_METHOD_VA
+	t.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_VirtualAccount{VirtualAccount: &commonv1.VirtualAccount{Bank: "BCA", Number: "381659999781254"}}}
+	return r, t
+}
 
 // server counts the requests that reach it.
 func server(t *testing.T, handle http.HandlerFunc) (*Client, *atomic.Int32) {
@@ -74,10 +88,44 @@ func TestCreate(t *testing.T) {
 		}
 		answer(http.StatusCreated, created)(w, r)
 	})
-	got := c.CreateQRIS(t.Context(), request)
+	got := c.Create(t.Context(), request)
 	want := &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: pending}
 	if !proto.Equal(got, want) || hits.Load() != 1 {
 		t.Errorf("got %v after %d requests", got, hits.Load())
+	}
+}
+
+func TestVirtualAccount(t *testing.T) {
+	request, pending := va()
+	reply := createdVA
+	c, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			answer(http.StatusOK, `{"data":[`+listedVA+`],"has_more":false}`)(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		want := `{"channel_code":"BCA_VIRTUAL_ACCOUNT","channel_properties":{"display_name":"Payment Gateway","expires_at":"2026-12-29T09:10:52Z"},"country":"ID","currency":"IDR","reference_id":"ref1","request_amount":10000,"type":"PAY"}`
+		if string(body) != want {
+			t.Errorf("sent %s", body)
+		}
+		answer(http.StatusCreated, reply)(w, r)
+	})
+	if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_CONFIRMED || !proto.Equal(got.Transaction, pending) {
+		t.Errorf("create: got %v", got)
+	}
+	// After a lost answer, the customer must get the same number.
+	if got, err := c.Find(t.Context(), "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], pending) {
+		t.Errorf("search: got %v, %v", got, err)
+	}
+	// Without a number, only a search can tell the customer where to pay.
+	for name, bad := range map[string]string{
+		"no number": strings.Replace(createdVA, "381659999781254", "", 1),
+		"a QR code": strings.Replace(createdVA, "VIRTUAL_ACCOUNT_NUMBER", "QR_STRING", 1),
+	} {
+		reply = bad
+		if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_AMBIGUOUS {
+			t.Errorf("%s: got %v", name, got)
+		}
 	}
 }
 
@@ -141,7 +189,7 @@ func TestCreateFailures(t *testing.T) {
 			if _, err := c.Find(t.Context(), "ref1"); err != nil {
 				t.Fatal(err)
 			}
-			got := c.CreateQRIS(t.Context(), request)
+			got := c.Create(t.Context(), request)
 			if got.Outcome != tt.want || got.ProviderCode != tt.code || got.Transaction != nil {
 				t.Errorf("got %v", got)
 			}
@@ -159,7 +207,7 @@ func TestCreateFailures(t *testing.T) {
 		"E10 no DNS": "http://xendit.invalid", "E10 refused": closed.URL, "E10 TLS": secure.URL,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := New(address, "test-key").CreateQRIS(t.Context(), request); got.Outcome != notSent {
+			if got := New(address, "test-key").Create(t.Context(), request); got.Outcome != notSent {
 				t.Errorf("got %v", got)
 			}
 		})

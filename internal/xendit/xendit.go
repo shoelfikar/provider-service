@@ -1,4 +1,5 @@
-// Package xendit makes and finds QRIS payments at Xendit.
+// Package xendit makes and finds payments at Xendit, by QRIS or by a virtual
+// account at BCA.
 package xendit
 
 import (
@@ -46,18 +47,29 @@ func New(address, key string) *Client {
 	}
 }
 
-// CreateQRIS sends one create and never repeats it. Xendit makes a new payment
-// for every request, even with the same reference and Idempotency-Key.
+// Supports tells whether Create and Find know the method.
+func Supports(m commonv1.Method) bool {
+	return m == commonv1.Method_METHOD_QRIS || m == commonv1.Method_METHOD_VA
+}
+
+// Create sends one create and never repeats it. Xendit makes a new payment for
+// every request, even with the same reference and Idempotency-Key.
 // https://docs.xendit.co/apidocs/create-payment-request
-func (c *Client) CreateQRIS(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+	channel, properties := "QRIS", map[string]any{"expires_at": r.GetExpiresAt().AsTime().Format(time.RFC3339)}
+	if r.GetMethod() == commonv1.Method_METHOD_VA {
+		channel = "BCA_VIRTUAL_ACCOUNT"
+		// Required, but the sandbox answers with the name of our account instead.
+		properties["display_name"] = "Payment Gateway"
+	}
 	body, err := json.Marshal(map[string]any{
 		"reference_id":       r.GetReferenceId(),
 		"type":               "PAY",
 		"country":            "ID",
 		"currency":           "IDR",
-		"channel_code":       "QRIS",
+		"channel_code":       channel,
 		"request_amount":     r.GetAmountIdr(),
-		"channel_properties": map[string]any{"expires_at": r.GetExpiresAt().AsTime().Format(time.RFC3339)},
+		"channel_properties": properties,
 	})
 	if err != nil {
 		return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
@@ -94,16 +106,19 @@ func (c *Client) CreateQRIS(ctx context.Context, r *providerv1.CreateTransaction
 	if err := json.Unmarshal(answer, &p); err != nil {
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", err)
 	}
-	qr := ""
+	t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, p.Properties.ExpiresAt)
 	for _, a := range p.Actions {
-		if a.Descriptor == "QR_STRING" {
-			qr = a.Value
+		switch {
+		case a.Value == "":
+		case r.GetMethod() == commonv1.Method_METHOD_QRIS && a.Descriptor == "QR_STRING":
+			t.Instruction = qrCode(a.Value)
+		case r.GetMethod() == commonv1.Method_METHOD_VA && a.Descriptor == "VIRTUAL_ACCOUNT_NUMBER":
+			t.Instruction = virtualAccount("BCA", a.Value)
 		}
 	}
-	t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, qr, p.Properties.ExpiresAt)
 	// A search can still find what is missing here.
 	if p.ID == "" || p.ReferenceID != r.GetReferenceId() || t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED ||
-		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && qr == "" {
+		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && t.Instruction == nil {
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", errors.New("the answer is incomplete"))
 	}
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: t}
@@ -135,6 +150,13 @@ func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Tr
 						ExpiresAt time.Time `json:"expires_at"`
 					} `json:"channel_properties"`
 				} `json:"qr_code"`
+				VirtualAccount struct {
+					Bank       string `json:"channel_code"`
+					Properties struct {
+						Number    string    `json:"virtual_account_number"`
+						ExpiresAt time.Time `json:"expires_at"`
+					} `json:"channel_properties"`
+				} `json:"virtual_account"`
 			} `json:"payment_method"`
 		}
 		HasMore bool `json:"has_more"`
@@ -154,8 +176,15 @@ func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Tr
 		if p.ReferenceID != referenceID || p.ID == "" {
 			return nil, errors.New("xendit search: the list has another payment")
 		}
-		qr := p.PaymentMethod.QRCode.Properties
-		found = append(found, transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, qr.QRString, qr.ExpiresAt))
+		qr, va := p.PaymentMethod.QRCode.Properties, p.PaymentMethod.VirtualAccount
+		t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, cmp.Or(qr.ExpiresAt, va.Properties.ExpiresAt))
+		switch {
+		case qr.QRString != "":
+			t.Instruction = qrCode(qr.QRString)
+		case va.Properties.Number != "":
+			t.Instruction = virtualAccount(va.Bank, va.Properties.Number)
+		}
+		found = append(found, t)
 	}
 	return found, nil
 }
@@ -202,7 +231,15 @@ func (c *Client) send(ctx context.Context, timeout time.Duration, method, path s
 	return res.StatusCode, answer, true, err
 }
 
-func transaction(ctx context.Context, id, status, failure string, amount int64, qr string, expires time.Time) *providerv1.Transaction {
+func qrCode(content string) *commonv1.Instruction {
+	return &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: content}}
+}
+
+func virtualAccount(bank, number string) *commonv1.Instruction {
+	return &commonv1.Instruction{Kind: &commonv1.Instruction_VirtualAccount{VirtualAccount: &commonv1.VirtualAccount{Bank: bank, Number: number}}}
+}
+
+func transaction(ctx context.Context, id, status, failure string, amount int64, expires time.Time) *providerv1.Transaction {
 	t := &providerv1.Transaction{ProviderTransactionId: id, AmountIdr: amount}
 	switch {
 	case status == "PENDING", status == "REQUIRES_ACTION", status == "ACCEPTING_PAYMENTS":
@@ -216,9 +253,6 @@ func transaction(ctx context.Context, id, status, failure string, amount int64, 
 		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_FAILED
 	default:
 		slog.WarnContext(ctx, "unknown status from xendit", "status", status, "transaction_id", id)
-	}
-	if qr != "" {
-		t.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: qr}}
 	}
 	if !expires.IsZero() {
 		t.ExpiresAt = timestamppb.New(expires)

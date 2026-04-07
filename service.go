@@ -15,14 +15,14 @@ import (
 	"github.com/shoelfikar/provider-service/internal/xendit"
 )
 
-// service only knows QRIS at Xendit so far.
+// service only knows Xendit so far.
 type service struct {
 	providerv1.UnimplementedProviderServiceServer
 	xendit *xendit.Client
 }
 
 func supported(p commonv1.Provider, m commonv1.Method) bool {
-	return p == commonv1.Provider_PROVIDER_XENDIT && m == commonv1.Method_METHOD_QRIS
+	return p == commonv1.Provider_PROVIDER_XENDIT && xendit.Supports(m)
 }
 
 func (s *service) SelectProvider(_ context.Context, r *providerv1.SelectProviderRequest) (*providerv1.SelectProviderResponse, error) {
@@ -40,7 +40,7 @@ func (s *service) CreateTransaction(ctx context.Context, r *providerv1.CreateTra
 		slog.ErrorContext(ctx, "asked for an unsupported payment", "provider", r.GetProvider(), "method", r.GetMethod())
 		return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}, nil
 	}
-	return s.xendit.CreateQRIS(ctx, r), nil
+	return s.xendit.Create(ctx, r), nil
 }
 
 func (s *service) FindTransactions(ctx context.Context, r *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
