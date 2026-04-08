@@ -48,7 +48,7 @@ func (s *service) FindTransactions(ctx context.Context, r *providerv1.FindTransa
 		return nil, status.Errorf(codes.InvalidArgument, "cannot search for %s at %s", r.GetMethod(), r.GetProvider())
 	}
 	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
-	found, err := s.xendit.Find(ctx, r.GetReferenceId())
+	found, err := s.xendit.Find(ctx, r.GetMethod(), r.GetReferenceId())
 	if err != nil {
 		slog.WarnContext(ctx, "search failed", "err", err)
 		// Not Unavailable: payment-service would then stop reading Kafka until the

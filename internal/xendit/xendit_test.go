@@ -114,7 +114,7 @@ func TestVirtualAccount(t *testing.T) {
 		t.Errorf("create: got %v", got)
 	}
 	// After a lost answer, the customer must get the same number.
-	if got, err := c.Find(t.Context(), "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], pending) {
+	if got, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], pending) {
 		t.Errorf("search: got %v, %v", got, err)
 	}
 	// Without a number, only a search can tell the customer where to pay.
@@ -126,6 +126,86 @@ func TestVirtualAccount(t *testing.T) {
 		if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_AMBIGUOUS {
 			t.Errorf("%s: got %v", name, got)
 		}
+	}
+}
+
+func TestWallets(t *testing.T) {
+	const (
+		web  = "https://ewallet-service-dev.xendit.co/ewallets/sandbox/checkout?token=t1"
+		deep = "https://ewallet-mock-connector.xendit.co/v1/ewallet_connector/checkouts?token=t1"
+		back = "https://pay.example.com/pay/ABC/kembali"
+	)
+	for _, tt := range []struct {
+		method             commonv1.Method
+		link               string
+		lifetime           time.Duration
+		actions, inTheList string
+	}{
+		{commonv1.Method_METHOD_DANA, web, 30 * time.Minute,
+			`{"type":"REDIRECT_CUSTOMER","descriptor":"DEEPLINK_URL","value":"` + deep + `"},{"type":"REDIRECT_CUSTOMER","descriptor":"WEB_URL","value":"` + web + `"},{"type":"REDIRECT_CUSTOMER","descriptor":"DEEPLINK_URL","value":"` + deep + `"}`,
+			`{"action":"AUTH","url":"` + web + `","url_type":"WEB","method":"GET","qr_code":null},{"action":"AUTH","url":"` + deep + `","url_type":"MOBILE","method":"GET","qr_code":null}`},
+		{commonv1.Method_METHOD_SHOPEEPAY, deep, 30 * time.Minute,
+			`{"type":"PRESENT_TO_CUSTOMER","descriptor":"QR_STRING","value":"test-qr-string"},{"type":"REDIRECT_CUSTOMER","descriptor":"DEEPLINK_URL","value":"` + deep + `"}`,
+			`{"action":"AUTH","url":"` + deep + `","url_type":"DEEPLINK","method":"GET","qr_code":null},{"action":"PRESENT_TO_CUSTOMER","url":null,"url_type":null,"method":null,"qr_code":"test-qr-string"}`},
+	} {
+		channel := strings.TrimPrefix(tt.method.String(), "METHOD_")
+		t.Run(channel, func(t *testing.T) {
+			made := time.Now().UTC().Truncate(time.Millisecond)
+			request, want := proto.CloneOf(request), proto.CloneOf(pending)
+			request.Method, request.ReturnUrl = tt.method, back
+			want.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_RedirectUrl{RedirectUrl: tt.link}}
+			want.ExpiresAt = timestamppb.New(made.Add(tt.lifetime))
+			reply := func(actions string) string {
+				return `{"payment_request_id":"pr-1","reference_id":"ref1","status":"REQUIRES_ACTION","request_amount":10000,"created":"` + made.Format(time.RFC3339Nano) + `",
+					"channel_properties":{"success_return_url":"` + back + `"},"actions":[` + actions + `]}`
+			}
+			list := func(status string, created time.Time) string {
+				return `{"data":[{"id":"pr-1","amount":10000,"reference_id":"ref1","status":"` + status + `","failure_code":null,"created":"` + created.Format(time.RFC3339Nano) + `",
+					"actions":[` + tt.inTheList + `],"payment_method":{"type":"EWALLET","qr_code":null,"virtual_account":null}}],"has_more":false}`
+			}
+			created, listed := reply(tt.actions), list("REQUIRES_ACTION", made)
+			c, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					answer(http.StatusOK, listed)(w, r)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				if string(body) != `{"channel_code":"`+channel+`","channel_properties":{"failure_return_url":"`+back+`","success_return_url":"`+back+`"},"country":"ID","currency":"IDR","reference_id":"ref1","request_amount":10000,"type":"PAY"}` {
+					t.Errorf("sent %s", body)
+				}
+				answer(http.StatusCreated, created)(w, r)
+			})
+			if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_CONFIRMED || !proto.Equal(got.Transaction, want) {
+				t.Errorf("create: got %v, want %v", got, want)
+			}
+			// After a lost answer, the customer must get the same link.
+			if got, err := c.Find(t.Context(), tt.method, "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
+				t.Errorf("search: got %v, %v, want %v", got, err, want)
+			}
+			// Xendit gives the same status to a payment that failed and to a link
+			// that nobody used.
+			for status, created := range map[providerv1.TransactionStatus]time.Time{
+				providerv1.TransactionStatus_TRANSACTION_STATUS_FAILED:  made.Add(time.Minute - tt.lifetime),
+				providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED: made.Add(-time.Minute - tt.lifetime),
+			} {
+				listed = list("FAILED", created)
+				if got, err := c.Find(t.Context(), tt.method, "ref1"); err != nil || len(got) != 1 || got[0].Status != status {
+					t.Errorf("got %v, %v, want %s", got, err, status)
+				}
+			}
+			// The page would follow any of these.
+			for name, bad := range map[string]string{
+				"no link":     "",
+				"a script":    `{"type":"REDIRECT_CUSTOMER","descriptor":"WEB_URL","value":"javascript:alert(1)"}`,
+				"not HTTPS":   `{"type":"REDIRECT_CUSTOMER","descriptor":"WEB_URL","value":"http://example.com"}`,
+				"only the QR": `{"type":"PRESENT_TO_CUSTOMER","descriptor":"QR_STRING","value":"https://example.com"}`,
+			} {
+				created = reply(bad)
+				if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_AMBIGUOUS {
+					t.Errorf("%s: got %v", name, got)
+				}
+			}
+		})
 	}
 }
 
@@ -186,7 +266,7 @@ func TestCreateFailures(t *testing.T) {
 			c.createTimeout = 200 * time.Millisecond
 			// net/http repeats some requests, but only on a connection that it has
 			// used before.
-			if _, err := c.Find(t.Context(), "ref1"); err != nil {
+			if _, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err != nil {
 				t.Fatal(err)
 			}
 			got := c.Create(t.Context(), request)
@@ -249,7 +329,7 @@ func TestFind(t *testing.T) {
 				}
 				answer(200, tt.body)(w, r)
 			})
-			got, err := c.Find(t.Context(), "ref1")
+			got, err := c.Find(t.Context(), request.GetMethod(), "ref1")
 			if err != nil || len(got) != len(tt.want) {
 				t.Fatalf("got %v, %v", got, err)
 			}
@@ -280,7 +360,7 @@ func TestFind(t *testing.T) {
 		t.Run("E33 "+name, func(t *testing.T) {
 			c, _ := server(t, handle)
 			c.findTimeout = 200 * time.Millisecond
-			if got, err := c.Find(t.Context(), "ref1"); err == nil {
+			if got, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err == nil {
 				t.Errorf("got %v without an error", got)
 			}
 		})
