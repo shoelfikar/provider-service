@@ -1,4 +1,5 @@
-// Package xendit makes and finds QRIS payments at Xendit.
+// Package xendit makes and finds payments at Xendit, by QRIS, a virtual
+// account at BCA, OVO, DANA or ShopeePay.
 package xendit
 
 import (
@@ -46,18 +47,54 @@ func New(address, key string) *Client {
 	}
 }
 
-// CreateQRIS sends one create and never repeats it. Xendit makes a new payment
-// for every request, even with the same reference and Idempotency-Key.
+// channels are the methods that Create and Find know.
+var channels = map[commonv1.Method]struct {
+	code string
+	// lifetime is set for a wallet. Xendit ignores expires_at for it, and does
+	// not tell when the payment ends.
+	lifetime time.Duration
+}{
+	commonv1.Method_METHOD_QRIS: {code: "QRIS"},
+	commonv1.Method_METHOD_VA:   {code: "BCA_VIRTUAL_ACCOUNT"},
+	// From the docs. The sandbox pays it at once, so we could not measure it.
+	// https://docs.xendit.co/docs/ovo
+	commonv1.Method_METHOD_OVO: {"OVO", 15 * time.Minute},
+	// The sandbox ends both after 30 minutes, but the docs say 24 hours for DANA.
+	// https://docs.xendit.co/docs/dana
+	commonv1.Method_METHOD_DANA:      {"DANA", 30 * time.Minute},
+	commonv1.Method_METHOD_SHOPEEPAY: {"SHOPEEPAY", 30 * time.Minute},
+}
+
+func Supports(m commonv1.Method) bool {
+	_, ok := channels[m]
+	return ok
+}
+
+// Create sends one create and never repeats it. Xendit makes a new payment for
+// every request, even with the same reference and Idempotency-Key.
 // https://docs.xendit.co/apidocs/create-payment-request
-func (c *Client) CreateQRIS(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+	channel := channels[r.GetMethod()]
+	properties := map[string]any{"expires_at": r.GetExpiresAt().AsTime().Format(time.RFC3339)}
+	switch {
+	case r.GetMethod() == commonv1.Method_METHOD_OVO:
+		// Xendit only accepts a number that starts with + and the country.
+		properties = map[string]any{"account_mobile_number": r.GetCustomerPhone()}
+	case channel.lifetime > 0:
+		// The sandbox ignores the address for a failure.
+		properties = map[string]any{"success_return_url": r.GetReturnUrl(), "failure_return_url": r.GetReturnUrl()}
+	case r.GetMethod() == commonv1.Method_METHOD_VA:
+		// Required, but the sandbox answers with the name of our account instead.
+		properties["display_name"] = "Payment Gateway"
+	}
 	body, err := json.Marshal(map[string]any{
 		"reference_id":       r.GetReferenceId(),
 		"type":               "PAY",
 		"country":            "ID",
 		"currency":           "IDR",
-		"channel_code":       "QRIS",
+		"channel_code":       channel.code,
 		"request_amount":     r.GetAmountIdr(),
-		"channel_properties": map[string]any{"expires_at": r.GetExpiresAt().AsTime().Format(time.RFC3339)},
+		"channel_properties": properties,
 	})
 	if err != nil {
 		return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
@@ -86,24 +123,32 @@ func (c *Client) CreateQRIS(ctx context.Context, r *providerv1.CreateTransaction
 		Amount      int64  `json:"request_amount"`
 		Status      string
 		FailureCode string `json:"failure_code"`
+		Created     time.Time
 		Properties  struct {
 			ExpiresAt time.Time `json:"expires_at"`
 		} `json:"channel_properties"`
-		Actions []struct{ Descriptor, Value string }
+		Actions []struct{ Type, Descriptor, Value string }
 	}
 	if err := json.Unmarshal(answer, &p); err != nil {
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", err)
 	}
-	qr := ""
+	t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, cmp.Or(p.Properties.ExpiresAt, linkEnd(r.GetMethod(), p.Created)))
 	for _, a := range p.Actions {
-		if a.Descriptor == "QR_STRING" {
-			qr = a.Value
+		switch {
+		case a.Value == "":
+		case r.GetMethod() == commonv1.Method_METHOD_QRIS && a.Descriptor == "QR_STRING":
+			t.Instruction = qrCode(a.Value)
+		case r.GetMethod() == commonv1.Method_METHOD_VA && a.Descriptor == "VIRTUAL_ACCOUNT_NUMBER":
+			t.Instruction = virtualAccount("BCA", a.Value)
+		case channel.lifetime > 0 && a.Type == "REDIRECT_CUSTOMER" && (t.Instruction == nil || a.Descriptor == "WEB_URL"):
+			t.Instruction = link(ctx, a.Value)
 		}
 	}
-	t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, qr, p.Properties.ExpiresAt)
+	// OVO asks the customer on the phone, so our page needs nothing.
+	missing := t.Instruction == nil && r.GetMethod() != commonv1.Method_METHOD_OVO
 	// A search can still find what is missing here.
 	if p.ID == "" || p.ReferenceID != r.GetReferenceId() || t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED ||
-		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && qr == "" {
+		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && missing {
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", errors.New("the answer is incomplete"))
 	}
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: t}
@@ -113,7 +158,7 @@ func (c *Client) CreateQRIS(ctx context.Context, r *providerv1.CreateTransaction
 //
 // Payments API v3 cannot search by reference, but this older list also has the
 // payments of v3.
-func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Transaction, error) {
+func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID string) ([]*providerv1.Transaction, error) {
 	code, answer, _, err := c.send(ctx, c.findTimeout, http.MethodGet, "/payment_requests?reference_id="+url.QueryEscape(referenceID), nil)
 	if err != nil {
 		return nil, err
@@ -123,11 +168,16 @@ func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Tr
 	}
 	var list struct {
 		Data []struct {
-			ID            string
-			ReferenceID   string `json:"reference_id"`
-			Amount        int64
-			Status        string
-			FailureCode   string `json:"failure_code"`
+			ID          string
+			ReferenceID string `json:"reference_id"`
+			Amount      int64
+			Status      string
+			FailureCode string `json:"failure_code"`
+			Created     time.Time
+			Actions     []struct {
+				URL     string
+				URLType string `json:"url_type"`
+			}
 			PaymentMethod struct {
 				QRCode struct {
 					Properties struct {
@@ -135,6 +185,13 @@ func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Tr
 						ExpiresAt time.Time `json:"expires_at"`
 					} `json:"channel_properties"`
 				} `json:"qr_code"`
+				VirtualAccount struct {
+					Bank       string `json:"channel_code"`
+					Properties struct {
+						Number    string    `json:"virtual_account_number"`
+						ExpiresAt time.Time `json:"expires_at"`
+					} `json:"channel_properties"`
+				} `json:"virtual_account"`
 			} `json:"payment_method"`
 		}
 		HasMore bool `json:"has_more"`
@@ -154,8 +211,20 @@ func (c *Client) Find(ctx context.Context, referenceID string) ([]*providerv1.Tr
 		if p.ReferenceID != referenceID || p.ID == "" {
 			return nil, errors.New("xendit search: the list has another payment")
 		}
-		qr := p.PaymentMethod.QRCode.Properties
-		found = append(found, transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, qr.QRString, qr.ExpiresAt))
+		qr, va := p.PaymentMethod.QRCode.Properties, p.PaymentMethod.VirtualAccount
+		t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, cmp.Or(qr.ExpiresAt, va.Properties.ExpiresAt, linkEnd(m, p.Created)))
+		switch {
+		case qr.QRString != "":
+			t.Instruction = qrCode(qr.QRString)
+		case va.Properties.Number != "":
+			t.Instruction = virtualAccount(va.Bank, va.Properties.Number)
+		}
+		for _, a := range p.Actions {
+			if channels[m].lifetime > 0 && a.URL != "" && (t.Instruction == nil || a.URLType == "WEB") {
+				t.Instruction = link(ctx, a.URL)
+			}
+		}
+		found = append(found, t)
 	}
 	return found, nil
 }
@@ -202,7 +271,35 @@ func (c *Client) send(ctx context.Context, timeout time.Duration, method, path s
 	return res.StatusCode, answer, true, err
 }
 
-func transaction(ctx context.Context, id, status, failure string, amount int64, qr string, expires time.Time) *providerv1.Transaction {
+func qrCode(content string) *commonv1.Instruction {
+	return &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: content}}
+}
+
+func virtualAccount(bank, number string) *commonv1.Instruction {
+	return &commonv1.Instruction{Kind: &commonv1.Instruction_VirtualAccount{VirtualAccount: &commonv1.VirtualAccount{Bank: bank, Number: number}}}
+}
+
+// link is a page of the wallet, or an address that opens its app. The web page
+// comes first, because it works without the app.
+func link(ctx context.Context, address string) *commonv1.Instruction {
+	// The customer follows it from our page, so it must not be a script.
+	if !strings.HasPrefix(address, "https://") {
+		slog.ErrorContext(ctx, "xendit sent a link that is not https")
+		return nil
+	}
+	return &commonv1.Instruction{Kind: &commonv1.Instruction_RedirectUrl{RedirectUrl: address}}
+}
+
+// linkEnd is when the link of a wallet stops working.
+func linkEnd(m commonv1.Method, created time.Time) time.Time {
+	lifetime := channels[m].lifetime
+	if lifetime == 0 || created.IsZero() {
+		return time.Time{}
+	}
+	return created.Add(lifetime)
+}
+
+func transaction(ctx context.Context, id, status, failure string, amount int64, expires time.Time) *providerv1.Transaction {
 	t := &providerv1.Transaction{ProviderTransactionId: id, AmountIdr: amount}
 	switch {
 	case status == "PENDING", status == "REQUIRES_ACTION", status == "ACCEPTING_PAYMENTS":
@@ -212,13 +309,14 @@ func transaction(ctx context.Context, id, status, failure string, amount int64, 
 	// The older list calls an expired payment failed.
 	case status == "EXPIRED", status == "FAILED" && failure == "PAYMENT_METHOD_EXPIRED":
 		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED
+	// A wallet link that nobody used fails without a code. DANA can still be paid
+	// after that, and then the status becomes SUCCEEDED.
+	case status == "FAILED" && failure == "" && !expires.IsZero() && time.Now().After(expires):
+		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED
 	case status == "FAILED", status == "CANCELED":
 		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_FAILED
 	default:
 		slog.WarnContext(ctx, "unknown status from xendit", "status", status, "transaction_id", id)
-	}
-	if qr != "" {
-		t.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: qr}}
 	}
 	if !expires.IsZero() {
 		t.ExpiresAt = timestamppb.New(expires)

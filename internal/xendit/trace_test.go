@@ -11,6 +11,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+
+	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 )
 
 // Every request has a span that shows how it ended, also when no answer came.
@@ -38,7 +40,7 @@ func TestSpans(t *testing.T) {
 				}
 				tt.handle(w, r)
 			})
-			c.CreateQRIS(t.Context(), request)
+			c.Create(t.Context(), request)
 			got := spans.Ended()
 			if len(got) != 1 || got[0].Name() != "xendit POST /v3/payment_requests" || got[0].Status().Code != tt.status {
 				t.Fatalf("spans %v", got)
@@ -60,7 +62,7 @@ func TestSpans(t *testing.T) {
 	t.Run("search", func(t *testing.T) {
 		spans.Reset()
 		c, _ := server(t, answer(http.StatusOK, `{"data":[],"has_more":false}`))
-		if _, err := c.Find(t.Context(), "ref1"); err != nil {
+		if _, err := c.Find(t.Context(), commonv1.Method_METHOD_QRIS, "ref1"); err != nil {
 			t.Fatal(err)
 		}
 		// A name with the reference would give every payment its own operation.

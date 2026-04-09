@@ -21,13 +21,15 @@ const (
 
 func TestSelectProvider(t *testing.T) {
 	s := &service{}
-	got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: qris})
-	if err != nil || got.GetProvider() != xenditID {
-		t.Errorf("got %v, %v", got, err)
+	for _, m := range []commonv1.Method{qris, commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO} {
+		got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: m})
+		if err != nil || got.GetProvider() != xenditID {
+			t.Errorf("%s: got %v, %v", m, got, err)
+		}
 	}
 	for _, r := range []*providerv1.SelectProviderRequest{
 		{Method: qris, Exclude: []commonv1.Provider{xenditID}},
-		{Method: commonv1.Method_METHOD_VA},
+		{},
 	} {
 		if got, err := s.SelectProvider(t.Context(), r); status.Code(err) != codes.Unavailable {
 			t.Errorf("%v: got %v, %v", r, got, err)
