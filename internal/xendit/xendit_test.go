@@ -209,6 +209,52 @@ func TestWallets(t *testing.T) {
 	}
 }
 
+func TestOVO(t *testing.T) {
+	made := time.Now().UTC().Truncate(time.Millisecond)
+	request, want := proto.CloneOf(request), proto.CloneOf(pending)
+	request.Method, request.CustomerPhone, request.ReturnUrl = commonv1.Method_METHOD_OVO, "+6281234567890", "https://pay.example.com/pay/ABC/kembali"
+	want.Instruction, want.ExpiresAt = nil, timestamppb.New(made.Add(15*time.Minute))
+	list := func(status, failure string, created time.Time) string {
+		return `{"data":[{"id":"pr-1","amount":10000,"reference_id":"ref1","status":"` + status + `","failure_code":` + failure + `,"created":"` + created.Format(time.RFC3339Nano) + `",
+			"actions":[],"payment_method":{"type":"EWALLET","qr_code":null,"virtual_account":null,"ewallet":{"channel_code":"OVO"}}}],"has_more":false}`
+	}
+	listed := list("REQUIRES_ACTION", "null", made)
+	c, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			answer(http.StatusOK, listed)(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if string(body) != `{"channel_code":"OVO","channel_properties":{"account_mobile_number":"+6281234567890"},"country":"ID","currency":"IDR","reference_id":"ref1","request_amount":10000,"type":"PAY"}` {
+			t.Errorf("sent %s", body)
+		}
+		answer(http.StatusCreated, `{"payment_request_id":"pr-1","reference_id":"ref1","status":"REQUIRES_ACTION","request_amount":10000,"created":"`+made.Format(time.RFC3339Nano)+`",
+			"channel_properties":{"account_mobile_number":"+6281234567890"},"actions":[]}`)(w, r)
+	})
+	if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_CONFIRMED || !proto.Equal(got.Transaction, want) {
+		t.Errorf("create: got %v, want %v", got, want)
+	}
+	if got, err := c.Find(t.Context(), request.Method, "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
+		t.Errorf("search: got %v, %v, want %v", got, err, want)
+	}
+	// Both unlock the payment, so neither may come from an answer that is unclear.
+	for _, tt := range []struct {
+		status, failure string
+		age             time.Duration
+		want            providerv1.TransactionStatus
+	}{
+		{"FAILED", `"USER_DECLINED_PAYMENT"`, time.Minute, providerv1.TransactionStatus_TRANSACTION_STATUS_FAILED},
+		{"FAILED", "null", 16 * time.Minute, providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED},
+		{"REQUIRES_ACTION", "null", 16 * time.Minute, providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING},
+		{"NEW", "null", time.Minute, providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED},
+	} {
+		listed = list(tt.status, tt.failure, made.Add(-tt.age))
+		if got, err := c.Find(t.Context(), request.Method, "ref1"); err != nil || len(got) != 1 || got[0].Status != tt.want {
+			t.Errorf("%s with %s: got %v, %v", tt.status, tt.failure, got, err)
+		}
+	}
+}
+
 func TestCreateFailures(t *testing.T) {
 	const (
 		notSent   = providerv1.Outcome_OUTCOME_NOT_SENT

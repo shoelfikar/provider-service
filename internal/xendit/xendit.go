@@ -1,5 +1,5 @@
 // Package xendit makes and finds payments at Xendit, by QRIS, a virtual
-// account at BCA, DANA or ShopeePay.
+// account at BCA, OVO, DANA or ShopeePay.
 package xendit
 
 import (
@@ -51,11 +51,14 @@ func New(address, key string) *Client {
 var channels = map[commonv1.Method]struct {
 	code string
 	// lifetime is set for a wallet. Xendit ignores expires_at for it, and does
-	// not tell when the link ends.
+	// not tell when the payment ends.
 	lifetime time.Duration
 }{
 	commonv1.Method_METHOD_QRIS: {code: "QRIS"},
 	commonv1.Method_METHOD_VA:   {code: "BCA_VIRTUAL_ACCOUNT"},
+	// From the docs. The sandbox pays it at once, so we could not measure it.
+	// https://docs.xendit.co/docs/ovo
+	commonv1.Method_METHOD_OVO: {"OVO", 15 * time.Minute},
 	// The sandbox ends both after 30 minutes, but the docs say 24 hours for DANA.
 	// https://docs.xendit.co/docs/dana
 	commonv1.Method_METHOD_DANA:      {"DANA", 30 * time.Minute},
@@ -74,6 +77,9 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 	channel := channels[r.GetMethod()]
 	properties := map[string]any{"expires_at": r.GetExpiresAt().AsTime().Format(time.RFC3339)}
 	switch {
+	case r.GetMethod() == commonv1.Method_METHOD_OVO:
+		// Xendit only accepts a number that starts with + and the country.
+		properties = map[string]any{"account_mobile_number": r.GetCustomerPhone()}
 	case channel.lifetime > 0:
 		// The sandbox ignores the address for a failure.
 		properties = map[string]any{"success_return_url": r.GetReturnUrl(), "failure_return_url": r.GetReturnUrl()}
@@ -138,9 +144,11 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 			t.Instruction = link(ctx, a.Value)
 		}
 	}
+	// OVO asks the customer on the phone, so our page needs nothing.
+	missing := t.Instruction == nil && r.GetMethod() != commonv1.Method_METHOD_OVO
 	// A search can still find what is missing here.
 	if p.ID == "" || p.ReferenceID != r.GetReferenceId() || t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED ||
-		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && t.Instruction == nil {
+		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && missing {
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", errors.New("the answer is incomplete"))
 	}
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: t}
