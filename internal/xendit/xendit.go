@@ -1,4 +1,4 @@
-// Package xendit makes and finds payments at Xendit, by QRIS, a virtual
+// Package xendit makes, finds and refunds payments at Xendit, by QRIS, a virtual
 // account at BCA, OVO, DANA or ShopeePay.
 package xendit
 
@@ -236,6 +236,9 @@ func (c *Client) send(ctx context.Context, timeout time.Duration, method, path s
 	defer cancel()
 	// Our trace stays here. Xendit has no use for its ID.
 	name, _, _ := strings.Cut(path, "?")
+	if strings.HasPrefix(name, "/v3/payment_requests/") {
+		name = "/v3/payment_requests/{id}"
+	}
 	ctx, span := otel.Tracer("provider-service").Start(ctx, "xendit "+method+" "+name, trace.WithSpanKind(trace.SpanKindClient))
 	defer func() {
 		if code != 0 {
@@ -260,6 +263,8 @@ func (c *Client) send(ctx context.Context, timeout time.Duration, method, path s
 	req.SetBasicAuth(c.key, "")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if strings.HasPrefix(path, "/v3/") {
 		req.Header.Set("api-version", "2024-11-11")
 	}
 	res, err := c.http.Do(req)

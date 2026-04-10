@@ -48,7 +48,7 @@ func TestCallers(t *testing.T) {
 			for _, m := range info.Methods {
 				want := codes.PermissionDenied
 				if service == "payment-service" {
-					want = map[string]codes.Code{"SelectProvider": codes.Unavailable, "CreateTransaction": codes.OK, "FindTransactions": codes.InvalidArgument}[m.Name]
+					want = map[string]codes.Code{"SelectProvider": codes.Unavailable, "CreateTransaction": codes.OK, "FindTransactions": codes.InvalidArgument, "FindRefunds": codes.FailedPrecondition, "CreateRefund": codes.OK}[m.Name]
 				}
 				err := conn.Invoke(t.Context(), "/"+name+"/"+m.Name, &emptypb.Empty{}, &emptypb.Empty{})
 				if status.Code(err) != want {

@@ -57,3 +57,37 @@ func (s *service) FindTransactions(ctx context.Context, r *providerv1.FindTransa
 	}
 	return &providerv1.FindTransactionsResponse{Transactions: found}, nil
 }
+
+// refundable is an error if the method has no refunds at the provider.
+func refundable(p commonv1.Provider, m commonv1.Method) error {
+	if !supported(p, m) || !xendit.Refundable(m) {
+		return status.Errorf(codes.FailedPrecondition, "%s has no refunds for %s", p, m)
+	}
+	return nil
+}
+
+func (s *service) FindRefunds(ctx context.Context, r *providerv1.FindRefundsRequest) (*providerv1.FindRefundsResponse, error) {
+	if err := refundable(r.GetProvider(), r.GetMethod()); err != nil {
+		return nil, err
+	}
+	if r.GetProviderTransactionId() == "" || r.GetReferenceId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "the transaction is missing")
+	}
+	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
+	paymentID, found, err := s.xendit.FindRefunds(ctx, r.GetProviderTransactionId(), r.GetReferenceId())
+	if err != nil {
+		slog.WarnContext(ctx, "cannot read the refunds", "err", err)
+		return nil, status.Error(codes.Aborted, err.Error()) // not Unavailable, see FindTransactions
+	}
+	return &providerv1.FindRefundsResponse{ProviderPaymentId: paymentID, Refunds: found}, nil
+}
+
+func (s *service) CreateRefund(ctx context.Context, r *providerv1.CreateRefundRequest) (*providerv1.CreateRefundResponse, error) {
+	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
+	if err := refundable(r.GetProvider(), r.GetMethod()); err != nil || r.GetProviderPaymentId() == "" || r.GetReferenceId() == "" || r.GetAmountIdr() <= 0 {
+		// An error would mean that the refund may exist.
+		slog.ErrorContext(ctx, "asked for an impossible refund", "provider", r.GetProvider(), "method", r.GetMethod())
+		return &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}, nil
+	}
+	return s.xendit.Refund(ctx, r), nil
+}

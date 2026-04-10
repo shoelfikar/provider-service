@@ -3,7 +3,7 @@ module github.com/shoelfikar/provider-service
 go 1.27.5
 
 require (
-	github.com/shoelfikar/payment-shared v0.3.0
+	github.com/shoelfikar/payment-shared v0.3.1-0.20260410070138-48b0ef0d5fd4
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/sdk v1.48.0
 	go.opentelemetry.io/otel/trace v1.48.0
