@@ -27,6 +27,8 @@ var callers = rpc.Callers{
 	providerv1.ProviderService_SelectProvider_FullMethodName:    {"payment-service"},
 	providerv1.ProviderService_CreateTransaction_FullMethodName: {"payment-service"},
 	providerv1.ProviderService_FindTransactions_FullMethodName:  {"payment-service"},
+	providerv1.ProviderService_FindRefunds_FullMethodName:       {"payment-service"},
+	providerv1.ProviderService_CreateRefund_FullMethodName:      {"payment-service"},
 }
 
 //go:embed migrations

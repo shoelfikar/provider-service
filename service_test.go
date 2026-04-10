@@ -57,3 +57,35 @@ func TestProviderDown(t *testing.T) {
 		t.Errorf("unsupported create: got %v, %v", made, err)
 	}
 }
+
+func TestRefunds(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer srv.Close()
+	s := &service{xendit: xendit.New(srv.URL, "test-key")}
+	find := &providerv1.FindRefundsRequest{Provider: xenditID, Method: qris, ReferenceId: "ref1", ProviderTransactionId: "pr-1"}
+	if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.Aborted {
+		t.Errorf("provider down: got %v", err)
+	}
+	for _, m := range []commonv1.Method{commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO} {
+		find.Method = m
+		if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("%s: got %v", m, err)
+		}
+	}
+	for _, tt := range []struct {
+		change func(*providerv1.CreateRefundRequest)
+		want   providerv1.Outcome
+	}{
+		{func(*providerv1.CreateRefundRequest) {}, providerv1.Outcome_OUTCOME_AMBIGUOUS},
+		{func(r *providerv1.CreateRefundRequest) { r.Method = commonv1.Method_METHOD_VA }, providerv1.Outcome_OUTCOME_NOT_SENT},
+		{func(r *providerv1.CreateRefundRequest) { r.Provider = commonv1.Provider_PROVIDER_DOKU }, providerv1.Outcome_OUTCOME_NOT_SENT},
+		{func(r *providerv1.CreateRefundRequest) { r.ProviderPaymentId = "" }, providerv1.Outcome_OUTCOME_NOT_SENT},
+		{func(r *providerv1.CreateRefundRequest) { r.AmountIdr = 0 }, providerv1.Outcome_OUTCOME_NOT_SENT},
+	} {
+		r := &providerv1.CreateRefundRequest{Provider: xenditID, Method: qris, ProviderPaymentId: "py-1", ReferenceId: "r1", AmountIdr: 3000}
+		tt.change(r)
+		if got, err := s.CreateRefund(t.Context(), r); err != nil || got.GetOutcome() != tt.want {
+			t.Errorf("%v: got %v, %v", r, got, err)
+		}
+	}
+}

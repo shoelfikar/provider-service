@@ -4,7 +4,7 @@ Adapter untuk Xendit, Midtrans, dan DOKU, circuit breaker, urutan provider, dan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`. Provider dan metode lain belum didukung.
+> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Provider dan metode lain belum didukung.
 
 Server gRPC memakai mTLS dan hanya menerima `payment-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
@@ -17,6 +17,8 @@ Masa tautan DANA dan ShopeePay tidak bisa diatur, dan Xendit tidak menyebutnya d
 OVO meminta persetujuan lewat ponsel pelanggan, jadi jawabannya tidak memuat instruksi. `customer_phone` harus berawalan `+62`. Masa bayarnya 15 menit menurut [dokumentasi OVO](https://docs.xendit.co/docs/ovo) dan tidak bisa diatur. Angka itu belum terukur, karena sandbox langsung melunasi semua pembayaran OVO.
 
 Permintaan create ke provider dikirim tepat satu kali. Hasil yang tidak jelas, misalnya timeout atau 5xx, dijawab `OUTCOME_AMBIGUOUS` supaya pemanggil mencari transaksinya dulu.
+
+Refund juga dikirim tepat satu kali. Penolakan `REFUND_IN_PROGRESS` dan `INELIGIBLE_TRANSACTION` dijawab `OUTCOME_AMBIGUOUS`, karena Xendit memakainya juga saat refund lain masih berjalan. Refund membutuhkan ID pembayaran berawalan `py-`, yang diambil dari permintaan pembayarannya. ID itu bisa belum ada sesaat setelah pembayaran lunas. [Xendit](https://docs.xendit.co/apidocs/create-refund) tidak mendukung refund untuk VA dan OVO sekali bayar.
 
 `DATABASE_URL` harus menunjuk ke database `payment_provider` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
 
