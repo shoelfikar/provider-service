@@ -25,7 +25,7 @@ const (
 		"channel_properties":{"expires_at":"2026-12-29T09:10:52.634884Z"},
 		"actions":[{"type":"PRESENT_TO_CUSTOMER","descriptor":"QR_STRING","value":"some-random-qr-string"}]}`
 	listed = `{"id":"pr-1","amount":10000,"reference_id":"ref1","status":"PENDING","actions":[],"failure_code":null,
-		"payment_method":{"type":"QR_CODE","ewallet":null,"status":"ACTIVE","qr_code":{"amount":10000,
+		"updated":"2026-12-28T09:10:52.703Z","payment_method":{"type":"QR_CODE","ewallet":null,"status":"ACTIVE","updated":"2026-12-28T09:10:58.055Z","qr_code":{"amount":10000,
 		"channel_properties":{"qr_string":"some-random-qr-string","expires_at":"2026-12-29T09:10:52.634884Z"}}}}`
 	createdVA = `{"payment_request_id":"pr-1","reference_id":"ref1","status":"REQUIRES_ACTION","request_amount":10000,
 		"channel_code":"BCA_VIRTUAL_ACCOUNT","channel_properties":{"display_name":"Some One","expires_at":"2026-12-29T09:10:52.634884Z"},
@@ -382,11 +382,19 @@ func TestFind(t *testing.T) {
 			for i, status := range tt.want {
 				want := proto.CloneOf(pending)
 				want.Status = status
+				if status == paid {
+					want.PaidAt = timestamppb.New(time.Date(2026, 12, 28, 9, 10, 58, 55e6, time.UTC))
+				}
 				if !proto.Equal(got[i], want) {
 					t.Errorf("got %v, want %v", got[i], want)
 				}
 			}
 		})
+	}
+
+	c, _ := server(t, answer(200, list(strings.Replace(with("SUCCEEDED", "null"), `"updated":"2026-12-28T09:10:58.055Z",`, "", 1))))
+	if got, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err != nil || len(got) != 1 || got[0].GetPaidAt() != nil {
+		t.Errorf("without the time of the payment: got %v, %v", got, err)
 	}
 
 	// None of these may look like an empty list, because that ends an attempt.

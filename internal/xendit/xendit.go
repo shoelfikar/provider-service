@@ -179,7 +179,8 @@ func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID string
 				URLType string `json:"url_type"`
 			}
 			PaymentMethod struct {
-				QRCode struct {
+				Updated time.Time
+				QRCode  struct {
 					Properties struct {
 						QRString  string    `json:"qr_string"`
 						ExpiresAt time.Time `json:"expires_at"`
@@ -213,6 +214,11 @@ func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID string
 		}
 		qr, va := p.PaymentMethod.QRCode.Properties, p.PaymentMethod.VirtualAccount
 		t := transaction(ctx, p.ID, p.Status, p.FailureCode, p.Amount, cmp.Or(qr.ExpiresAt, va.Properties.ExpiresAt, linkEnd(m, p.Created)))
+		// The request itself keeps the time of its creation. Its payment method,
+		// which no other request shares, changes when the customer pays.
+		if at := p.PaymentMethod.Updated; t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PAID && !at.IsZero() {
+			t.PaidAt = timestamppb.New(at)
+		}
 		switch {
 		case qr.QRString != "":
 			t.Instruction = qrCode(qr.QRString)
