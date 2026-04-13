@@ -10,6 +10,7 @@ import (
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+	"github.com/shoelfikar/payment-shared/kit/support"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
 
 	"github.com/shoelfikar/provider-service/internal/xendit"
@@ -60,7 +61,7 @@ func (s *service) FindTransactions(ctx context.Context, r *providerv1.FindTransa
 
 // refundable is an error if the method has no refunds at the provider.
 func refundable(p commonv1.Provider, m commonv1.Method) error {
-	if !supported(p, m) || !xendit.Refundable(m) {
+	if !support.Refunds(p, m) {
 		return status.Errorf(codes.FailedPrecondition, "%s has no refunds for %s", p, m)
 	}
 	return nil
