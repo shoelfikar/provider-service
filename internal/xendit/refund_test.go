@@ -30,17 +30,6 @@ var (
 	pendingRefund = &providerv1.Refund{ProviderRefundId: "rfd-1", ReferenceId: "r1", AmountIdr: 3000, Status: providerv1.RefundStatus_REFUND_STATUS_PENDING}
 )
 
-func TestRefundable(t *testing.T) {
-	for m, want := range map[commonv1.Method]bool{
-		commonv1.Method_METHOD_QRIS: true, commonv1.Method_METHOD_DANA: true, commonv1.Method_METHOD_SHOPEEPAY: true,
-		commonv1.Method_METHOD_VA: false, commonv1.Method_METHOD_OVO: false, commonv1.Method_METHOD_UNSPECIFIED: false,
-	} {
-		if got := Refundable(m); got != want {
-			t.Errorf("%s: got %v", m, got)
-		}
-	}
-}
-
 func TestRefund(t *testing.T) {
 	c, hits := server(t, func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any

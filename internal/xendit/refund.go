@@ -10,16 +10,8 @@ import (
 	"net/url"
 	"strings"
 
-	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 )
-
-// Refundable is false for a virtual account, which Xendit refuses, and for OVO,
-// where only merchant-initiated payments have refunds.
-// https://docs.xendit.co/docs/ovo
-func Refundable(m commonv1.Method) bool {
-	return m == commonv1.Method_METHOD_QRIS || m == commonv1.Method_METHOD_DANA || m == commonv1.Method_METHOD_SHOPEEPAY
-}
 
 type refund struct {
 	ID          string `json:"refund_id"`
