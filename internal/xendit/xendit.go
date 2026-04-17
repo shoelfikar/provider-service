@@ -9,23 +9,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+
+	"github.com/shoelfikar/provider-service/internal/wire"
 )
 
 // Address is where Xendit serves test mode and live mode. The key decides
@@ -34,17 +29,12 @@ const Address = "https://api.xendit.co"
 
 type Client struct {
 	address, key string
-	http         *http.Client
 	// The slowest create in our sandbox tests took 15.6 seconds.
 	createTimeout, findTimeout time.Duration
 }
 
 func New(address, key string) *Client {
-	return &Client{
-		address: address, key: key, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second,
-		// What another address answers says nothing about our create.
-		http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-	}
+	return &Client{address: address, key: key, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second}
 }
 
 // channels are the methods that Create and Find know.
@@ -238,34 +228,14 @@ func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID string
 // send returns the answer of Xendit. If there is an error, sent tells whether
 // a part of the request may have left this process.
 func (c *Client) send(ctx context.Context, timeout time.Duration, method, path string, body []byte) (code int, answer []byte, sent bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	// Our trace stays here. Xendit has no use for its ID.
 	name, _, _ := strings.Cut(path, "?")
 	if strings.HasPrefix(name, "/v3/payment_requests/") {
 		name = "/v3/payment_requests/{id}"
 	}
-	ctx, span := otel.Tracer("provider-service").Start(ctx, "xendit "+method+" "+name, trace.WithSpanKind(trace.SpanKindClient))
-	defer func() {
-		if code != 0 {
-			span.SetAttributes(attribute.Int("http.response.status_code", code))
-		}
-		if err != nil {
-			span.SetStatus(codes.Error, err.Error())
-		} else if code >= 400 {
-			span.SetStatus(codes.Error, "")
-		}
-		span.End()
-	}()
-	// Nothing is written before there is a connection, with TLS already set up.
-	var connected atomic.Bool
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }})
-	req, err := http.NewRequestWithContext(ctx, method, c.address+path, bytes.NewReader(body))
+	req, err := http.NewRequest(method, c.address+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, false, err
 	}
-	// net/http cannot repeat a request whose body it cannot read again.
-	req.GetBody = nil
 	req.SetBasicAuth(c.key, "")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
@@ -273,13 +243,7 @@ func (c *Client) send(ctx context.Context, timeout time.Duration, method, path s
 	if strings.HasPrefix(path, "/v3/") {
 		req.Header.Set("api-version", "2024-11-11")
 	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return 0, nil, connected.Load(), err
-	}
-	defer res.Body.Close()
-	answer, err = io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	return res.StatusCode, answer, true, err
+	return wire.Send(ctx, timeout, "xendit "+method+" "+name, req)
 }
 
 func qrCode(content string) *commonv1.Instruction {
