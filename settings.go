@@ -11,6 +11,7 @@ import (
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	"github.com/shoelfikar/payment-shared/kit/config"
 
+	"github.com/shoelfikar/provider-service/internal/midtrans"
 	"github.com/shoelfikar/provider-service/internal/xendit"
 )
 
@@ -21,11 +22,15 @@ func newAdapters() (map[commonv1.Provider]adapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	adapters := map[commonv1.Provider]adapter{commonv1.Provider_PROVIDER_XENDIT: xendit.New(xendit.Address, key)}
 	const sandbox = "SB-Mid-server-"
-	if key := os.Getenv("MIDTRANS_SECRET_KEY"); key != "" && (!strings.HasPrefix(key, sandbox) || key == sandbox) {
-		return nil, errors.New("MIDTRANS_SECRET_KEY is not a sandbox key, want prefix " + sandbox)
+	if key := os.Getenv("MIDTRANS_SECRET_KEY"); key != "" {
+		if !strings.HasPrefix(key, sandbox) || key == sandbox {
+			return nil, errors.New("MIDTRANS_SECRET_KEY is not a sandbox key, want prefix " + sandbox)
+		}
+		adapters[commonv1.Provider_PROVIDER_MIDTRANS] = midtrans.New(midtrans.Address, key)
 	}
-	return map[commonv1.Provider]adapter{commonv1.Provider_PROVIDER_XENDIT: xendit.New(xendit.Address, key)}, nil
+	return adapters, nil
 }
 
 // providerOrders reads PROVIDERS_QRIS and the same variable of every other
