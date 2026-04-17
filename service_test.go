@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	xenditID = commonv1.Provider_PROVIDER_XENDIT
-	midtrans = commonv1.Provider_PROVIDER_MIDTRANS
-	doku     = commonv1.Provider_PROVIDER_DOKU
-	qris     = commonv1.Method_METHOD_QRIS
-	va       = commonv1.Method_METHOD_VA
+	xenditID   = commonv1.Provider_PROVIDER_XENDIT
+	midtransID = commonv1.Provider_PROVIDER_MIDTRANS
+	dokuID     = commonv1.Provider_PROVIDER_DOKU
+	qris       = commonv1.Method_METHOD_QRIS
+	va         = commonv1.Method_METHOD_VA
 )
 
 // fake is a provider that only takes one method.
@@ -43,7 +43,7 @@ func (f fake) Find(context.Context, commonv1.Method, string) ([]*providerv1.Tran
 func TestSelectProvider(t *testing.T) {
 	// DOKU has no credentials.
 	s := &service{adapters: map[commonv1.Provider]adapter{
-		xenditID: xendit.New("", "test-key"), midtrans: fake{name: "midtrans", method: va},
+		xenditID: xendit.New("", "test-key"), midtransID: fake{name: "midtrans", method: va},
 	}}
 	type list = []commonv1.Provider
 	for _, tt := range []struct {
@@ -52,14 +52,14 @@ func TestSelectProvider(t *testing.T) {
 		want           commonv1.Provider // 0 for none
 	}{
 		{list{xenditID}, nil, va, xenditID},
-		{list{xenditID, midtrans}, nil, va, xenditID},
-		{list{midtrans, xenditID}, nil, va, midtrans},
-		{list{midtrans, xenditID}, list{midtrans}, va, xenditID},
-		{list{midtrans, xenditID}, list{midtrans, xenditID}, va, 0},
-		{list{doku, midtrans, xenditID}, nil, va, midtrans},
-		{list{doku}, nil, va, 0},
-		{list{midtrans, xenditID}, nil, qris, xenditID},
-		{list{midtrans}, nil, qris, 0},
+		{list{xenditID, midtransID}, nil, va, xenditID},
+		{list{midtransID, xenditID}, nil, va, midtransID},
+		{list{midtransID, xenditID}, list{midtransID}, va, xenditID},
+		{list{midtransID, xenditID}, list{midtransID, xenditID}, va, 0},
+		{list{dokuID, midtransID, xenditID}, nil, va, midtransID},
+		{list{dokuID}, nil, va, 0},
+		{list{midtransID, xenditID}, nil, qris, xenditID},
+		{list{midtransID}, nil, qris, 0},
 		{nil, nil, va, 0},
 	} {
 		s.orders = map[commonv1.Method][]commonv1.Provider{tt.method: tt.order}
@@ -76,14 +76,14 @@ func TestSelectProvider(t *testing.T) {
 // A running payment stays at its provider when the order changes.
 func TestProviderOutOfOrder(t *testing.T) {
 	s := &service{
-		adapters: map[commonv1.Provider]adapter{midtrans: fake{name: "midtrans", method: va}, doku: fake{name: "doku", method: va}},
-		orders:   map[commonv1.Method][]commonv1.Provider{va: {doku}},
+		adapters: map[commonv1.Provider]adapter{midtransID: fake{name: "midtrans", method: va}, dokuID: fake{name: "doku", method: va}},
+		orders:   map[commonv1.Method][]commonv1.Provider{va: {dokuID}},
 	}
-	made, err := s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: midtrans, Method: va})
+	made, err := s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: midtransID, Method: va})
 	if err != nil || made.GetProviderCode() != "midtrans" {
 		t.Errorf("create: got %v, %v", made, err)
 	}
-	found, err := s.FindTransactions(t.Context(), &providerv1.FindTransactionsRequest{Provider: midtrans, Method: va})
+	found, err := s.FindTransactions(t.Context(), &providerv1.FindTransactionsRequest{Provider: midtransID, Method: va})
 	if err != nil || len(found.GetTransactions()) != 1 || found.GetTransactions()[0].GetProviderTransactionId() != "midtrans" {
 		t.Errorf("search: got %v, %v", found, err)
 	}
@@ -104,7 +104,7 @@ func TestProviderDown(t *testing.T) {
 		t.Errorf("search: got %v, %v", found, err)
 	}
 
-	made, err = s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: doku, Method: qris})
+	made, err = s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: dokuID, Method: qris})
 	if err != nil || made.GetOutcome() != providerv1.Outcome_OUTCOME_NOT_SENT {
 		t.Errorf("unsupported create: got %v, %v", made, err)
 	}

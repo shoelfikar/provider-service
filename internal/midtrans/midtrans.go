@@ -1,0 +1,219 @@
+// Package midtrans makes and finds payments at Midtrans, by QRIS or a virtual
+// account at BCA.
+package midtrans
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+
+	"github.com/shoelfikar/provider-service/internal/wire"
+)
+
+// Address only serves the sandbox. Live payments have another host.
+const Address = "https://api.sandbox.midtrans.com"
+
+// jakarta is the time zone of every time in an answer.
+var jakarta = time.FixedZone("WIB", 7*60*60)
+
+type Client struct {
+	address, key               string
+	createTimeout, findTimeout time.Duration
+}
+
+func New(address, key string) *Client {
+	return &Client{address: address, key: key, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second}
+}
+
+func (*Client) Supports(m commonv1.Method) bool {
+	return m == commonv1.Method_METHOD_QRIS || m == commonv1.Method_METHOD_VA
+}
+
+// payment is the answer to a create and to a search. Everything is a string,
+// also the amount and the code.
+type payment struct {
+	Code        string `json:"status_code"`
+	ID          string `json:"transaction_id"`
+	ReferenceID string `json:"order_id"`
+	Amount      string `json:"gross_amount"`
+	Status      string `json:"transaction_status"`
+	Expires     string `json:"expiry_time"`
+	Settled     string `json:"settlement_time"`
+	// Only the answer to a create has it.
+	QRString  string `json:"qr_string"`
+	VANumbers []struct {
+		Bank   string
+		Number string `json:"va_number"`
+	} `json:"va_numbers"`
+}
+
+// Create sends one create and never repeats it.
+// https://docs.midtrans.com/reference/charge-transactions-1
+func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+	in := map[string]any{
+		"payment_type":        "qris",
+		"transaction_details": map[string]any{"order_id": r.GetReferenceId(), "gross_amount": r.GetAmountIdr()},
+		// It counts from the moment that Midtrans makes the payment.
+		"custom_expiry": map[string]any{"expiry_duration": int64(time.Until(r.GetExpiresAt().AsTime()).Seconds()), "unit": "second"},
+	}
+	if r.GetMethod() == commonv1.Method_METHOD_VA {
+		in["payment_type"], in["bank_transfer"] = "bank_transfer", map[string]any{"bank": "bca"}
+	}
+	body, err := json.Marshal(in)
+	if err != nil {
+		return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, c.address+"/v2/charge", bytes.NewReader(body))
+	if err != nil {
+		return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", r.GetProviderKey())
+	code, answer, sent, err := c.send(ctx, c.createTimeout, "midtrans POST /v2/charge", req)
+	if err != nil && !sent {
+		return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
+	}
+	if err != nil {
+		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", err)
+	}
+
+	var p payment
+	parseErr := json.Unmarshal(answer, &p)
+	reason := cmp.Or(p.Code, fmt.Sprintf("HTTP %d", code))
+	// Most refusals come with HTTP 200, and only the body has the real code.
+	if code == http.StatusOK {
+		code, _ = strconv.Atoi(p.Code)
+	}
+	if code == http.StatusUnauthorized {
+		slog.ErrorContext(ctx, "midtrans refuses our key, so every payment fails until an admin fixes it")
+	}
+	switch code {
+	case http.StatusOK, http.StatusCreated:
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return failed(ctx, providerv1.Outcome_OUTCOME_REJECTED, reason, nil)
+	default:
+		// Such as 202 for a key that is still in use, and 406 for a reference
+		// that already has a payment.
+		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, reason, parseErr)
+	}
+	t, err := p.transaction(ctx, r.GetReferenceId())
+	// A search can still find what is missing here.
+	if err != nil || t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED ||
+		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && t.Instruction == nil {
+		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, reason, cmp.Or(err, errors.New("the answer is incomplete")))
+	}
+	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: t}
+}
+
+// Find returns an empty list only if Midtrans says that it has nothing. It never
+// has more than one payment, also if the reference has several (E37), and a
+// payment by QRIS comes without its code (E35).
+// https://docs.midtrans.com/reference/get-transaction-status
+func (c *Client) Find(ctx context.Context, _ commonv1.Method, referenceID string) ([]*providerv1.Transaction, error) {
+	req, err := http.NewRequest(http.MethodGet, c.address+"/v2/"+url.PathEscape(referenceID)+"/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	code, answer, _, err := c.send(ctx, c.findTimeout, "midtrans GET /v2/{id}/status", req)
+	if err != nil {
+		return nil, err
+	}
+	var p payment
+	if err := json.Unmarshal(answer, &p); err != nil {
+		return nil, fmt.Errorf("midtrans search: HTTP %d: %w", code, err)
+	}
+	// The sandbox sends this with HTTP 200.
+	if p.Code == "404" && (code == http.StatusOK || code == http.StatusNotFound) {
+		return nil, nil
+	}
+	if code != http.StatusOK || p.ID == "" {
+		return nil, fmt.Errorf("midtrans refused a search: HTTP %d, code %q", code, p.Code)
+	}
+	t, err := p.transaction(ctx, referenceID)
+	if err != nil {
+		return nil, fmt.Errorf("midtrans search: %w", err)
+	}
+	return []*providerv1.Transaction{t}, nil
+}
+
+// FindRefunds and Refund are never called, because support.Refunds does not
+// have Midtrans yet.
+func (*Client) FindRefunds(context.Context, string, string) (string, []*providerv1.Refund, error) {
+	return "", nil, errors.New("refunds at midtrans are not supported")
+}
+
+func (*Client) Refund(context.Context, *providerv1.CreateRefundRequest) *providerv1.CreateRefundResponse {
+	return &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}
+}
+
+func (c *Client) send(ctx context.Context, timeout time.Duration, name string, req *http.Request) (int, []byte, bool, error) {
+	req.SetBasicAuth(c.key, "")
+	req.Header.Set("Accept", "application/json")
+	return wire.Send(ctx, timeout, name, req)
+}
+
+func (p *payment) transaction(ctx context.Context, referenceID string) (*providerv1.Transaction, error) {
+	if p.ID == "" || p.ReferenceID != referenceID {
+		return nil, errors.New("the answer has another payment")
+	}
+	amount, err := strconv.ParseInt(strings.TrimSuffix(p.Amount, ".00"), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("amount: %w", err)
+	}
+	t := &providerv1.Transaction{ProviderTransactionId: p.ID, AmountIdr: amount, ExpiresAt: parseTime(ctx, p.Expires)}
+	switch p.Status {
+	case "pending":
+		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING
+	// A refund does not change that the customer has paid.
+	case "settlement", "capture", "refund", "partial_refund":
+		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_PAID
+		t.PaidAt = parseTime(ctx, p.Settled)
+	case "expire":
+		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED
+	case "deny", "cancel", "failure":
+		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_FAILED
+	default:
+		slog.WarnContext(ctx, "unknown status from midtrans", "status", p.Status, "transaction_id", p.ID)
+	}
+	switch {
+	case p.QRString != "":
+		t.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: p.QRString}}
+	case len(p.VANumbers) == 1 && p.VANumbers[0].Number != "":
+		t.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_VirtualAccount{VirtualAccount: &commonv1.VirtualAccount{
+			Bank: strings.ToUpper(p.VANumbers[0].Bank), Number: p.VANumbers[0].Number,
+		}}}
+	}
+	return t, nil
+}
+
+// parseTime returns nil without a time, which means that it is not known.
+func parseTime(ctx context.Context, s string) *timestamppb.Timestamp {
+	if s == "" {
+		return nil
+	}
+	at, err := time.ParseInLocation(time.DateTime, s, jakarta)
+	if err != nil {
+		slog.WarnContext(ctx, "midtrans sent a time that we cannot read", "err", err)
+		return nil
+	}
+	return timestamppb.New(at)
+}
+
+func failed(ctx context.Context, o providerv1.Outcome, code string, err error) *providerv1.CreateTransactionResponse {
+	slog.WarnContext(ctx, "midtrans made no payment that we know of", "outcome", o, "code", code, "err", err)
+	return &providerv1.CreateTransactionResponse{Outcome: o, ProviderCode: code}
+}
