@@ -12,44 +12,72 @@ import (
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 	"github.com/shoelfikar/payment-shared/kit/support"
 	"github.com/shoelfikar/payment-shared/kit/telemetry"
-
-	"github.com/shoelfikar/provider-service/internal/xendit"
 )
 
-// service only knows Xendit so far.
-type service struct {
-	providerv1.UnimplementedProviderServiceServer
-	xendit *xendit.Client
+// adapter talks to one provider.
+type adapter interface {
+	Supports(commonv1.Method) bool
+	Create(context.Context, *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse
+	Find(ctx context.Context, m commonv1.Method, referenceID string) ([]*providerv1.Transaction, error)
+	FindRefunds(ctx context.Context, transactionID, referenceID string) (paymentID string, found []*providerv1.Refund, err error)
+	Refund(context.Context, *providerv1.CreateRefundRequest) *providerv1.CreateRefundResponse
 }
 
-func supported(p commonv1.Provider, m commonv1.Method) bool {
-	return p == commonv1.Provider_PROVIDER_XENDIT && xendit.Supports(m)
+type service struct {
+	providerv1.UnimplementedProviderServiceServer
+	// adapters has only the providers with credentials.
+	adapters map[commonv1.Provider]adapter
+	// orders is only for new attempts. The others stay at their provider, also if
+	// it is no longer in here.
+	orders map[commonv1.Method][]commonv1.Provider
+}
+
+// adapter returns nil if the provider cannot take the method.
+func (s *service) adapter(p commonv1.Provider, m commonv1.Method) adapter {
+	if a := s.adapters[p]; a != nil && a.Supports(m) {
+		return a
+	}
+	return nil
+}
+
+// warnSkipped names the providers that the order has, but that are never used.
+func (s *service) warnSkipped(ctx context.Context) {
+	for m, order := range s.orders {
+		for _, p := range order {
+			if s.adapter(p, m) == nil {
+				slog.WarnContext(ctx, "this provider is skipped, because it has no credentials or no support for the method", "provider", p.String(), "method", m.String())
+			}
+		}
+	}
 }
 
 func (s *service) SelectProvider(_ context.Context, r *providerv1.SelectProviderRequest) (*providerv1.SelectProviderResponse, error) {
-	p := commonv1.Provider_PROVIDER_XENDIT
-	if !supported(p, r.GetMethod()) || slices.Contains(r.GetExclude(), p) {
-		return nil, status.Errorf(codes.Unavailable, "no provider for %s", r.GetMethod())
+	for _, p := range s.orders[r.GetMethod()] {
+		if s.adapter(p, r.GetMethod()) != nil && !slices.Contains(r.GetExclude(), p) {
+			return &providerv1.SelectProviderResponse{Provider: p}, nil
+		}
 	}
-	return &providerv1.SelectProviderResponse{Provider: p}, nil
+	return nil, status.Errorf(codes.Unavailable, "no provider for %s", r.GetMethod())
 }
 
 func (s *service) CreateTransaction(ctx context.Context, r *providerv1.CreateTransactionRequest) (*providerv1.CreateTransactionResponse, error) {
 	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
-	if !supported(r.GetProvider(), r.GetMethod()) {
+	a := s.adapter(r.GetProvider(), r.GetMethod())
+	if a == nil {
 		// An error would mean that the payment may exist.
 		slog.ErrorContext(ctx, "asked for an unsupported payment", "provider", r.GetProvider(), "method", r.GetMethod())
 		return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}, nil
 	}
-	return s.xendit.Create(ctx, r), nil
+	return a.Create(ctx, r), nil
 }
 
 func (s *service) FindTransactions(ctx context.Context, r *providerv1.FindTransactionsRequest) (*providerv1.FindTransactionsResponse, error) {
-	if !supported(r.GetProvider(), r.GetMethod()) {
+	a := s.adapter(r.GetProvider(), r.GetMethod())
+	if a == nil {
 		return nil, status.Errorf(codes.InvalidArgument, "cannot search for %s at %s", r.GetMethod(), r.GetProvider())
 	}
 	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
-	found, err := s.xendit.Find(ctx, r.GetMethod(), r.GetReferenceId())
+	found, err := a.Find(ctx, r.GetMethod(), r.GetReferenceId())
 	if err != nil {
 		slog.WarnContext(ctx, "search failed", "err", err)
 		// Not Unavailable: payment-service would then stop reading Kafka until the
@@ -71,11 +99,15 @@ func (s *service) FindRefunds(ctx context.Context, r *providerv1.FindRefundsRequ
 	if err := refundable(r.GetProvider(), r.GetMethod()); err != nil {
 		return nil, err
 	}
+	a := s.adapter(r.GetProvider(), r.GetMethod())
+	if a == nil {
+		return nil, status.Errorf(codes.InvalidArgument, "cannot search for refunds at %s", r.GetProvider())
+	}
 	if r.GetProviderTransactionId() == "" || r.GetReferenceId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "the transaction is missing")
 	}
 	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
-	paymentID, found, err := s.xendit.FindRefunds(ctx, r.GetProviderTransactionId(), r.GetReferenceId())
+	paymentID, found, err := a.FindRefunds(ctx, r.GetProviderTransactionId(), r.GetReferenceId())
 	if err != nil {
 		slog.WarnContext(ctx, "cannot read the refunds", "err", err)
 		return nil, status.Error(codes.Aborted, err.Error()) // not Unavailable, see FindTransactions
@@ -85,10 +117,11 @@ func (s *service) FindRefunds(ctx context.Context, r *providerv1.FindRefundsRequ
 
 func (s *service) CreateRefund(ctx context.Context, r *providerv1.CreateRefundRequest) (*providerv1.CreateRefundResponse, error) {
 	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
-	if err := refundable(r.GetProvider(), r.GetMethod()); err != nil || r.GetProviderPaymentId() == "" || r.GetReferenceId() == "" || r.GetAmountIdr() <= 0 {
+	a := s.adapter(r.GetProvider(), r.GetMethod())
+	if err := refundable(r.GetProvider(), r.GetMethod()); err != nil || a == nil || r.GetProviderPaymentId() == "" || r.GetReferenceId() == "" || r.GetAmountIdr() <= 0 {
 		// An error would mean that the refund may exist.
 		slog.ErrorContext(ctx, "asked for an impossible refund", "provider", r.GetProvider(), "method", r.GetMethod())
 		return &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}, nil
 	}
-	return s.xendit.Refund(ctx, r), nil
+	return a.Refund(ctx, r), nil
 }

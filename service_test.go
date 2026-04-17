@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,31 +17,82 @@ import (
 
 const (
 	xenditID = commonv1.Provider_PROVIDER_XENDIT
+	midtrans = commonv1.Provider_PROVIDER_MIDTRANS
+	doku     = commonv1.Provider_PROVIDER_DOKU
 	qris     = commonv1.Method_METHOD_QRIS
+	va       = commonv1.Method_METHOD_VA
 )
 
+// fake is a provider that only takes one method.
+type fake struct {
+	adapter
+	name   string
+	method commonv1.Method
+}
+
+func (f fake) Supports(m commonv1.Method) bool { return m == f.method }
+
+func (f fake) Create(context.Context, *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_REJECTED, ProviderCode: f.name}
+}
+
+func (f fake) Find(context.Context, commonv1.Method, string) ([]*providerv1.Transaction, error) {
+	return []*providerv1.Transaction{{ProviderTransactionId: f.name}}, nil
+}
+
 func TestSelectProvider(t *testing.T) {
-	s := &service{}
-	for _, m := range []commonv1.Method{qris, commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO} {
-		got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: m})
-		if err != nil || got.GetProvider() != xenditID {
-			t.Errorf("%s: got %v, %v", m, got, err)
+	// DOKU has no credentials.
+	s := &service{adapters: map[commonv1.Provider]adapter{
+		xenditID: xendit.New("", "test-key"), midtrans: fake{name: "midtrans", method: va},
+	}}
+	type list = []commonv1.Provider
+	for _, tt := range []struct {
+		order, exclude list
+		method         commonv1.Method
+		want           commonv1.Provider // 0 for none
+	}{
+		{list{xenditID}, nil, va, xenditID},
+		{list{xenditID, midtrans}, nil, va, xenditID},
+		{list{midtrans, xenditID}, nil, va, midtrans},
+		{list{midtrans, xenditID}, list{midtrans}, va, xenditID},
+		{list{midtrans, xenditID}, list{midtrans, xenditID}, va, 0},
+		{list{doku, midtrans, xenditID}, nil, va, midtrans},
+		{list{doku}, nil, va, 0},
+		{list{midtrans, xenditID}, nil, qris, xenditID},
+		{list{midtrans}, nil, qris, 0},
+		{nil, nil, va, 0},
+	} {
+		s.orders = map[commonv1.Method][]commonv1.Provider{tt.method: tt.order}
+		got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: tt.method, Exclude: tt.exclude})
+		if got.GetProvider() != tt.want || (tt.want == 0) != (status.Code(err) == codes.Unavailable) {
+			t.Errorf("%+v: got %v, %v", tt, got, err)
 		}
 	}
-	for _, r := range []*providerv1.SelectProviderRequest{
-		{Method: qris, Exclude: []commonv1.Provider{xenditID}},
-		{},
-	} {
-		if got, err := s.SelectProvider(t.Context(), r); status.Code(err) != codes.Unavailable {
-			t.Errorf("%v: got %v, %v", r, got, err)
-		}
+	if got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{}); status.Code(err) != codes.Unavailable {
+		t.Errorf("no method: got %v, %v", got, err)
+	}
+}
+
+// A running payment stays at its provider when the order changes.
+func TestProviderOutOfOrder(t *testing.T) {
+	s := &service{
+		adapters: map[commonv1.Provider]adapter{midtrans: fake{name: "midtrans", method: va}, doku: fake{name: "doku", method: va}},
+		orders:   map[commonv1.Method][]commonv1.Provider{va: {doku}},
+	}
+	made, err := s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: midtrans, Method: va})
+	if err != nil || made.GetProviderCode() != "midtrans" {
+		t.Errorf("create: got %v, %v", made, err)
+	}
+	found, err := s.FindTransactions(t.Context(), &providerv1.FindTransactionsRequest{Provider: midtrans, Method: va})
+	if err != nil || len(found.GetTransactions()) != 1 || found.GetTransactions()[0].GetProviderTransactionId() != "midtrans" {
+		t.Errorf("search: got %v, %v", found, err)
 	}
 }
 
 func TestProviderDown(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer srv.Close()
-	s := &service{xendit: xendit.New(srv.URL, "test-key")}
+	s := &service{adapters: map[commonv1.Provider]adapter{xenditID: xendit.New(srv.URL, "test-key")}}
 
 	made, err := s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: xenditID, Method: qris, ReferenceId: "ref1"})
 	if err != nil || made.GetOutcome() != providerv1.Outcome_OUTCOME_AMBIGUOUS {
@@ -52,16 +104,23 @@ func TestProviderDown(t *testing.T) {
 		t.Errorf("search: got %v, %v", found, err)
 	}
 
-	made, err = s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: commonv1.Provider_PROVIDER_DOKU, Method: qris})
+	made, err = s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: doku, Method: qris})
 	if err != nil || made.GetOutcome() != providerv1.Outcome_OUTCOME_NOT_SENT {
 		t.Errorf("unsupported create: got %v, %v", made, err)
 	}
 }
 
 func TestRefunds(t *testing.T) {
+	none := &service{}
+	if _, err := none.FindRefunds(t.Context(), &providerv1.FindRefundsRequest{Provider: xenditID, Method: qris}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("no credentials: got %v", err)
+	}
+	if got, err := none.CreateRefund(t.Context(), &providerv1.CreateRefundRequest{Provider: xenditID, Method: qris, ProviderPaymentId: "py-1", ReferenceId: "r1", AmountIdr: 1}); err != nil || got.GetOutcome() != providerv1.Outcome_OUTCOME_NOT_SENT {
+		t.Errorf("no credentials: got %v, %v", got, err)
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer srv.Close()
-	s := &service{xendit: xendit.New(srv.URL, "test-key")}
+	s := &service{adapters: map[commonv1.Provider]adapter{xenditID: xendit.New(srv.URL, "test-key")}}
 	find := &providerv1.FindRefundsRequest{Provider: xenditID, Method: qris, ReferenceId: "ref1", ProviderTransactionId: "pr-1"}
 	if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.Aborted {
 		t.Errorf("provider down: got %v", err)

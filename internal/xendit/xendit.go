@@ -65,7 +65,7 @@ var channels = map[commonv1.Method]struct {
 	commonv1.Method_METHOD_SHOPEEPAY: {"SHOPEEPAY", 30 * time.Minute},
 }
 
-func Supports(m commonv1.Method) bool {
+func (*Client) Supports(m commonv1.Method) bool {
 	_, ok := channels[m]
 	return ok
 }

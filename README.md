@@ -8,7 +8,9 @@ Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang seb
 
 Server gRPC memakai mTLS dan hanya menerima `payment-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
-`XENDIT_SECRET_KEY` wajib berisi key mode test, yang berawalan `xnd_development_`. Service menolak berjalan dengan key lain.
+`XENDIT_SECRET_KEY` wajib berisi key mode test, yang berawalan `xnd_development_`. Service menolak berjalan dengan key lain. `MIDTRANS_SECRET_KEY` boleh kosong, tetapi jika diisi harus berawalan `SB-Mid-server-`.
+
+`PROVIDERS_QRIS`, `PROVIDERS_VA`, `PROVIDERS_OVO`, `PROVIDERS_DANA`, dan `PROVIDERS_SHOPEEPAY` mengatur urutan provider tiap metode, misalnya `doku,xendit`. Tanpa variabel itu, metodenya hanya memakai Xendit. Provider tanpa kredensial, atau yang belum mendukung metodenya, dilewati dan dicatat di log saat service mulai. Urutan hanya berlaku untuk percobaan baru. Percobaan lama tetap di provider-nya, jadi jangan hapus kredensial sebuah provider selama masih ada pembayaran yang berjalan di sana.
 
 Kedaluwarsa kode QR dan nomor VA mengikuti `expires_at` dari `payment-service`. Xendit mengganti nama penerima di VA dengan nama akunnya di sandbox.
 
