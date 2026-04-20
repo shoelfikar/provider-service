@@ -1,6 +1,10 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"slices"
 	"strings"
 	"testing"
@@ -33,7 +37,54 @@ func TestProviderOrders(t *testing.T) {
 	}
 }
 
+func TestMidtransDANA(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := base64.StdEncoding.EncodeToString(der)
+	for _, tt := range []struct {
+		name                string
+		id, secret, partner string
+		key                 string
+		dana                bool
+		want                string // in the error
+	}{
+		{"nothing", "", "", "", "", false, ""},
+		{"everything", "id", "topsecret", "partner", good, true, ""},
+		{"no key", "id", "topsecret", "partner", "", false, "MIDTRANS_PRIVATE_KEY"},
+		{"no partner", "id", "topsecret", "", good, false, "MIDTRANS_BI_SNAP_PARTNER_ID"},
+		{"a broken key", "id", "topsecret", "partner", "topsecret!", false, "base64"},
+		{"another kind of key", "id", "topsecret", "partner", "dG9wc2VjcmV0", false, "PKCS #8"},
+	} {
+		t.Setenv("XENDIT_SECRET_KEY", "xnd_development_topsecret")
+		t.Setenv("MIDTRANS_SECRET_KEY", "SB-Mid-server-topsecret")
+		t.Setenv("MIDTRANS_BI_SNAP_CLIENT_ID", tt.id)
+		t.Setenv("MIDTRANS_BI_SNAP_CLIENT_SECRET", tt.secret)
+		t.Setenv("MIDTRANS_BI_SNAP_PARTNER_ID", tt.partner)
+		t.Setenv("MIDTRANS_PRIVATE_KEY", tt.key)
+		got, err := newAdapters()
+		if tt.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "topsecret") {
+				t.Errorf("%s: got %v", tt.name, err)
+			}
+			continue
+		}
+		if err != nil || got[midtransID].Supports(commonv1.Method_METHOD_DANA) != tt.dana || !got[midtransID].Supports(va) {
+			t.Errorf("%s: got %v, %v", tt.name, got, err)
+		}
+	}
+}
+
 func TestNewAdapters(t *testing.T) {
+	for _, name := range []string{"CLIENT_ID", "CLIENT_SECRET", "PARTNER_ID"} {
+		t.Setenv("MIDTRANS_BI_SNAP_"+name, "")
+	}
+	t.Setenv("MIDTRANS_PRIVATE_KEY", "")
 	for _, tt := range []struct {
 		xendit, midtrans string
 		ok               bool

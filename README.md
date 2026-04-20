@@ -4,7 +4,7 @@ Adapter untuk Xendit, Midtrans, dan DOKU, circuit breaker, urutan provider, dan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Di Midtrans, yang sudah ada adalah membuat dan mencari QRIS dan virtual account BCA. Provider dan metode lain belum didukung.
+> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Di Midtrans, yang sudah ada adalah membuat dan mencari pembayaran dengan metode yang sama, tanpa refund. Provider dan metode lain belum didukung.
 
 Server gRPC memakai mTLS dan hanya menerima `payment-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
@@ -19,6 +19,10 @@ Masa tautan DANA dan ShopeePay tidak bisa diatur, dan Xendit tidak menyebutnya d
 OVO meminta persetujuan lewat ponsel pelanggan, jadi jawabannya tidak memuat instruksi. `customer_phone` harus berawalan `+62`. Masa bayarnya 15 menit menurut [dokumentasi OVO](https://docs.xendit.co/docs/ovo) dan tidak bisa diatur. Angka itu belum terukur, karena sandbox langsung melunasi semua pembayaran OVO.
 
 Midtrans hanya bisa dipanggil di alamat sandbox-nya. Penolakannya sering datang dengan HTTP 200, jadi kode yang dipakai adalah `status_code` di dalam isinya. Kode 202 dan 406 dijawab `OUTCOME_AMBIGUOUS`, karena transaksinya mungkin sudah ada. Pencarian QRIS di Midtrans tidak memuat kode QR. QRIS lewat Midtrans belum diuji sampai lunas, karena simulatornya menolak pembayaran.
+
+OVO, DANA, dan ShopeePay lewat Midtrans dibuat dari dokumentasi dan **belum diuji** sampai lunas, karena metodenya belum aktif di akun sandbox kami. Yang sudah terbukti di sandbox hanya penolakannya: 402 untuk OVO dan ShopeePay, dan 401 untuk DANA. Masa bayar [OVO](https://docs.midtrans.com/reference/ewallet-ovo) selalu 65 detik.
+
+DANA di Midtrans hanya tersedia lewat [BI-SNAP](https://docs.midtrans.com/reference/direct-debit-api-gopay), yang punya alamat dan kredensial sendiri: `MIDTRANS_BI_SNAP_CLIENT_ID`, `MIDTRANS_BI_SNAP_CLIENT_SECRET`, `MIDTRANS_BI_SNAP_PARTNER_ID`, dan `MIDTRANS_PRIVATE_KEY`. Isi semuanya atau kosongkan semuanya. Tanpa kredensial itu, DANA tidak pernah dikirim ke Midtrans. Private key ditulis sebagai PKCS #8 dalam satu baris base64, tanpa baris awal dan akhir PEM. Kredensial BI-SNAP tidak menunjukkan apakah ia live atau sandbox, jadi alamat sandbox ditulis tetap di kode. Notifikasi BI-SNAP belum diterima, sehingga pembayaran DANA hanya diketahui lunas lewat pencarian.
 
 Permintaan create ke provider dikirim tepat satu kali. Hasil yang tidak jelas, misalnya timeout atau 5xx, dijawab `OUTCOME_AMBIGUOUS` supaya pemanggil mencari transaksinya dulu.
 
