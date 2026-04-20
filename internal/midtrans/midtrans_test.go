@@ -3,6 +3,7 @@ package midtrans
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -21,7 +22,8 @@ import (
 // The IDs such as E13 are the rows of docs/FAILURES.md in payment-platform.
 
 const (
-	// Answers of the sandbox, without the fields that we do not read.
+	// Answers of the sandbox, without the fields that we do not read. Those for
+	// OVO and ShopeePay are from the docs, because our account cannot make one.
 	created = `{"status_code":"201","status_message":"Success, Bank Transfer transaction is created","transaction_id":"tx-1","order_id":"ref1",
 		"gross_amount":"10000.00","currency":"IDR","payment_type":"bank_transfer","transaction_time":"2026-12-27 15:47:01","transaction_status":"pending",
 		"va_numbers":[{"bank":"bca","va_number":"51791826801297381755084"}],"expiry_time":"2026-12-28 15:47:00"}`
@@ -31,6 +33,12 @@ const (
 	foundQRIS = `{"status_code":"201","status_message":"Success, transaction is found","transaction_id":"tx-1","order_id":"ref1",
 		"gross_amount":"10000.00","currency":"IDR","payment_type":"qris","transaction_time":"2026-12-27 15:47:01","transaction_status":"pending",
 		"expiry_time":"2026-12-28 15:47:00"}`
+	createdOVO = `{"status_code":"201","status_message":"Ovo transaction is created","transaction_id":"tx-1","order_id":"ref1",
+		"gross_amount":"10000.00","currency":"IDR","payment_type":"ovo","transaction_time":"2026-12-28 15:45:55","transaction_status":"pending",
+		"fraud_status":"accept","expiry_time":"2026-12-28 15:47:00","payer_phone_number":"081200000001"}`
+	createdShopeePay = `{"status_code":"201","status_message":"ShopeePay transaction is created","channel_response_code":"0","transaction_id":"tx-1","order_id":"ref1",
+		"gross_amount":"10000.00","currency":"IDR","payment_type":"shopeepay","transaction_time":"2026-12-27 15:47:01","transaction_status":"pending",
+		"actions":[{"name":"deeplink-redirect","method":"GET","url":"https://wallet.example/pay?token=1"}]}`
 	nothing = `{"status_code":"404","status_message":"Transaction doesn't exist.","id":"a5fd7c77"}`
 
 	notSent   = providerv1.Outcome_OUTCOME_NOT_SENT
@@ -39,6 +47,9 @@ const (
 	ambiguous = providerv1.Outcome_OUTCOME_AMBIGUOUS
 	qris      = commonv1.Method_METHOD_QRIS
 	va        = commonv1.Method_METHOD_VA
+	ovo       = commonv1.Method_METHOD_OVO
+	dana      = commonv1.Method_METHOD_DANA
+	shopeepay = commonv1.Method_METHOD_SHOPEEPAY
 )
 
 var pending = &providerv1.Transaction{
@@ -49,7 +60,8 @@ var pending = &providerv1.Transaction{
 }
 
 func request(m commonv1.Method) *providerv1.CreateTransactionRequest {
-	return &providerv1.CreateTransactionRequest{Method: m, ReferenceId: "ref1", ProviderKey: "key1", AmountIdr: 10000, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour))}
+	return &providerv1.CreateTransactionRequest{Method: m, ReferenceId: "ref1", ProviderKey: "key1", AmountIdr: 10000, ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+		CustomerPhone: "+6281200000001", ReturnUrl: "https://pay.example/kembali"}
 }
 
 // server counts the requests that reach it.
@@ -61,7 +73,7 @@ func server(t *testing.T, handle http.HandlerFunc) (*Client, *atomic.Int32) {
 		handle(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	return New(srv.URL, "test-key"), hits
+	return New(srv.URL, "test-key", nil), hits
 }
 
 func answer(code int, body string) http.HandlerFunc {
@@ -76,38 +88,56 @@ func cut(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }
 func TestCreate(t *testing.T) {
 	code := proto.CloneOf(pending)
 	code.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "some-qr-string"}}
+	// The page needs nothing for OVO. ShopeePay does not tell when its link ends.
+	phone, wallet := proto.CloneOf(pending), proto.CloneOf(pending)
+	phone.Instruction, wallet.ExpiresAt = nil, nil
+	wallet.Instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_RedirectUrl{RedirectUrl: "https://wallet.example/pay?token=1"}}
 	for _, tt := range []struct {
 		method       commonv1.Method
 		answer, kind string
-		bank         map[string]string
-		want         *providerv1.Transaction
+		// options is the object that only this method has.
+		field   string
+		options map[string]string
+		want    *providerv1.Transaction
 	}{
-		{va, created, "bank_transfer", map[string]string{"bank": "bca"}, pending},
-		{qris, createdQRIS, "qris", nil, code},
+		{va, created, "bank_transfer", "bank_transfer", map[string]string{"bank": "bca"}, pending},
+		{qris, createdQRIS, "qris", "", nil, code},
+		{ovo, createdOVO, "ovo", "ovo", map[string]string{"payer_phone_number": "081200000001"}, phone},
+		{shopeepay, createdShopeePay, "shopeepay", "shopeepay", map[string]string{"callback_url": "https://pay.example/kembali"}, wallet},
 	} {
 		c, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
 			var in struct {
-				Type   string            `json:"payment_type"`
-				Bank   map[string]string `json:"bank_transfer"`
+				Type   string `json:"payment_type"`
 				Detail struct {
 					ID     string `json:"order_id"`
 					Amount int64  `json:"gross_amount"`
 				} `json:"transaction_details"`
-				Expiry struct {
+				Expiry *struct {
 					Duration int64 `json:"expiry_duration"`
 					Unit     string
 				} `json:"custom_expiry"`
 			}
-			err := json.NewDecoder(r.Body).Decode(&in)
+			body, _ := io.ReadAll(r.Body)
+			err := json.Unmarshal(body, &in)
+			var fields map[string]json.RawMessage
+			json.Unmarshal(body, &fields)
+			var options map[string]string
+			json.Unmarshal(fields[tt.field], &options)
 			key, _, _ := r.BasicAuth()
 			if err != nil || r.Method != "POST" || r.URL.Path != "/v2/charge" || key != "test-key" || r.Header.Get("Idempotency-Key") != "key1" {
 				t.Errorf("got %s %s with %v, %v", r.Method, r.URL, r.Header, err)
 			}
-			if in.Type != tt.kind || in.Bank["bank"] != tt.bank["bank"] || in.Detail.ID != "ref1" || in.Detail.Amount != 10000 {
+			if in.Type != tt.kind || !maps.Equal(options, tt.options) || in.Detail.ID != "ref1" || in.Detail.Amount != 10000 {
 				t.Errorf("got %+v", in)
 			}
-			// Never later than what we tell the customer.
-			if in.Expiry.Unit != "second" || in.Expiry.Duration > 3600 || in.Expiry.Duration < 3590 {
+			if tt.method == ovo {
+				if in.Expiry != nil {
+					t.Error("OVO has its own time")
+				}
+			} else if in.Expiry == nil {
+				t.Errorf("%s: no expiry", tt.method)
+				// Never later than what we tell the customer.
+			} else if in.Expiry.Unit != "second" || in.Expiry.Duration > 3600 || in.Expiry.Duration < 3590 {
 				t.Errorf("expiry %+v", in.Expiry)
 			}
 			answer(200, tt.answer)(w, r)
@@ -201,9 +231,27 @@ func TestCreateFailures(t *testing.T) {
 	if got := c.Create(t.Context(), request(qris)); got.Outcome != ambiguous {
 		t.Errorf("QRIS without a code: got %v", got)
 	}
+	for name, body := range map[string]string{
+		"without a link":  strings.Replace(createdShopeePay, "deeplink-redirect", "other", 1),
+		"with a bad link": strings.Replace(createdShopeePay, "https://wallet", "javascript://wallet", 1),
+	} {
+		c, _ := server(t, answer(200, body))
+		if got := c.Create(t.Context(), request(shopeepay)); got.Outcome != ambiguous {
+			t.Errorf("ShopeePay %s: got %v", name, got)
+		}
+	}
+	// Midtrans has no payment then, so the OVO lock may end at once.
+	c, _ = server(t, answer(200, `{"status_code":"404","status_message":"User with requested phone number doesn't exist","id":"781ea7c4"}`))
+	if got := c.Create(t.Context(), request(ovo)); got.Outcome != rejected || got.ProviderCode != "404" {
+		t.Errorf("OVO without an account: got %v", got)
+	}
+	c, _ = server(t, answer(404, `<html>`))
+	if got := c.Create(t.Context(), request(ovo)); got.Outcome != ambiguous {
+		t.Errorf("OVO with a 404 of something else: got %v", got)
+	}
 	closed := httptest.NewServer(nil)
 	closed.Close()
-	if got := New(closed.URL, "test-key").Create(t.Context(), request(va)); got.Outcome != notSent {
+	if got := New(closed.URL, "test-key", nil).Create(t.Context(), request(va)); got.Outcome != notSent {
 		t.Errorf("E10: got %v", got)
 	}
 }

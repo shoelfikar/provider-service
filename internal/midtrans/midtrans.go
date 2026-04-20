@@ -1,5 +1,5 @@
-// Package midtrans makes and finds payments at Midtrans, by QRIS or a virtual
-// account at BCA.
+// Package midtrans makes and finds payments at Midtrans, by QRIS, a virtual
+// account at BCA, OVO, DANA or ShopeePay.
 package midtrans
 
 import (
@@ -33,14 +33,22 @@ var jakarta = time.FixedZone("WIB", 7*60*60)
 type Client struct {
 	address, key               string
 	createTimeout, findTimeout time.Duration
+	// dana is nil without its credentials.
+	dana *DANA
 }
 
-func New(address, key string) *Client {
-	return &Client{address: address, key: key, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second}
+func New(address, key string, dana *DANA) *Client {
+	return &Client{address: address, key: key, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second, dana: dana}
 }
 
-func (*Client) Supports(m commonv1.Method) bool {
-	return m == commonv1.Method_METHOD_QRIS || m == commonv1.Method_METHOD_VA
+func (c *Client) Supports(m commonv1.Method) bool {
+	switch m {
+	case commonv1.Method_METHOD_QRIS, commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO, commonv1.Method_METHOD_SHOPEEPAY:
+		return true
+	case commonv1.Method_METHOD_DANA:
+		return c.dana != nil
+	}
+	return false
 }
 
 // payment is the answer to a create and to a search. Everything is a string,
@@ -59,19 +67,32 @@ type payment struct {
 		Bank   string
 		Number string `json:"va_number"`
 	} `json:"va_numbers"`
+	Actions []struct{ Name, URL string }
 }
 
 // Create sends one create and never repeats it.
 // https://docs.midtrans.com/reference/charge-transactions-1
 func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+	if r.GetMethod() == commonv1.Method_METHOD_DANA {
+		return c.createDANA(ctx, r)
+	}
 	in := map[string]any{
 		"payment_type":        "qris",
 		"transaction_details": map[string]any{"order_id": r.GetReferenceId(), "gross_amount": r.GetAmountIdr()},
 		// It counts from the moment that Midtrans makes the payment.
 		"custom_expiry": map[string]any{"expiry_duration": int64(time.Until(r.GetExpiresAt().AsTime()).Seconds()), "unit": "second"},
 	}
-	if r.GetMethod() == commonv1.Method_METHOD_VA {
+	switch r.GetMethod() {
+	case commonv1.Method_METHOD_VA:
 		in["payment_type"], in["bank_transfer"] = "bank_transfer", map[string]any{"bank": "bca"}
+	case commonv1.Method_METHOD_SHOPEEPAY:
+		in["payment_type"], in["shopeepay"] = "shopeepay", map[string]any{"callback_url": r.GetReturnUrl()}
+	case commonv1.Method_METHOD_OVO:
+		// The docs write the number without the country.
+		phone := "0" + strings.TrimPrefix(r.GetCustomerPhone(), "+62")
+		in["payment_type"], in["ovo"] = "ovo", map[string]any{"payer_phone_number": phone}
+		// Always 65 seconds. https://docs.midtrans.com/reference/ewallet-ovo
+		delete(in, "custom_expiry")
 	}
 	body, err := json.Marshal(in)
 	if err != nil {
@@ -101,9 +122,10 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 	if code == http.StatusUnauthorized {
 		slog.ErrorContext(ctx, "midtrans refuses our key, so every payment fails until an admin fixes it")
 	}
-	switch code {
-	case http.StatusOK, http.StatusCreated:
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+	switch {
+	case code == http.StatusOK, code == http.StatusCreated:
+	// The number has no OVO account.
+	case refused(code), code == http.StatusNotFound && p.Code == "404" && r.GetMethod() == commonv1.Method_METHOD_OVO:
 		return failed(ctx, providerv1.Outcome_OUTCOME_REJECTED, reason, nil)
 	default:
 		// Such as 202 for a key that is still in use, and 406 for a reference
@@ -111,9 +133,11 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, reason, parseErr)
 	}
 	t, err := p.transaction(ctx, r.GetReferenceId())
+	// OVO asks the customer on the phone, so our page needs nothing.
+	missing := t.GetInstruction() == nil && r.GetMethod() != commonv1.Method_METHOD_OVO
 	// A search can still find what is missing here.
 	if err != nil || t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED ||
-		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && t.Instruction == nil {
+		t.Status == providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING && missing {
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, reason, cmp.Or(err, errors.New("the answer is incomplete")))
 	}
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: t}
@@ -122,8 +146,12 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 // Find returns an empty list only if Midtrans says that it has nothing. A
 // reference can have several payments, but a search by it only gives the last
 // one, so the payment of a webhook also needs a search by its own ID (E37). A
-// payment by QRIS comes without its code (E35).
-func (c *Client) Find(ctx context.Context, _ commonv1.Method, referenceID, transactionID string) ([]*providerv1.Transaction, error) {
+// payment by QRIS comes without its code (E35), and one by a wallet without its
+// link.
+func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID, transactionID string) ([]*providerv1.Transaction, error) {
+	if m == commonv1.Method_METHOD_DANA {
+		return c.findDANA(ctx, referenceID)
+	}
 	var found []*providerv1.Transaction
 	t, err := c.status(ctx, referenceID, referenceID)
 	if err != nil {
@@ -221,7 +249,31 @@ func (p *payment) transaction(ctx context.Context, referenceID string) (*provide
 			Bank: strings.ToUpper(p.VANumbers[0].Bank), Number: p.VANumbers[0].Number,
 		}}}
 	}
+	for _, a := range p.Actions {
+		if a.Name == "deeplink-redirect" {
+			t.Instruction = link(ctx, a.URL)
+		}
+	}
 	return t, nil
+}
+
+// link is an address that opens the app of the wallet.
+func link(ctx context.Context, address string) *commonv1.Instruction {
+	// The customer follows it from our page, so it must not be a script.
+	if !strings.HasPrefix(address, "https://") {
+		slog.ErrorContext(ctx, "midtrans sent a link that is not https")
+		return nil
+	}
+	return &commonv1.Instruction{Kind: &commonv1.Instruction_RedirectUrl{RedirectUrl: address}}
+}
+
+// refused is true if the code says that Midtrans made no payment.
+func refused(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return false
 }
 
 // parseTime returns nil without a time, which means that it is not known.

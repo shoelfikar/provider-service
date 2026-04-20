@@ -28,9 +28,33 @@ func newAdapters() (map[commonv1.Provider]adapter, error) {
 		if !strings.HasPrefix(key, sandbox) || key == sandbox {
 			return nil, errors.New("MIDTRANS_SECRET_KEY is not a sandbox key, want prefix " + sandbox)
 		}
-		adapters[commonv1.Provider_PROVIDER_MIDTRANS] = midtrans.New(midtrans.Address, key)
+		dana, err := midtransDANA()
+		if err != nil {
+			return nil, err
+		}
+		adapters[commonv1.Provider_PROVIDER_MIDTRANS] = midtrans.New(midtrans.Address, key, dana)
 	}
 	return adapters, nil
+}
+
+// midtransDANA returns nil if there are no credentials for BI-SNAP. They do not
+// show whether they are live, so only the address keeps us in the sandbox.
+func midtransDANA() (*midtrans.DANA, error) {
+	var values, missing []string
+	for _, name := range []string{"MIDTRANS_BI_SNAP_CLIENT_ID", "MIDTRANS_BI_SNAP_CLIENT_SECRET", "MIDTRANS_BI_SNAP_PARTNER_ID", "MIDTRANS_PRIVATE_KEY"} {
+		if v := os.Getenv(name); v != "" {
+			values = append(values, v)
+		} else {
+			missing = append(missing, name)
+		}
+	}
+	if len(values) == 0 {
+		return nil, nil
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("DANA at midtrans also needs %s", strings.Join(missing, ", "))
+	}
+	return midtrans.NewDANA(midtrans.DANAAddress, values[0], values[1], values[2], values[3])
 }
 
 // providerOrders reads PROVIDERS_QRIS and the same variable of every other
