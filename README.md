@@ -4,7 +4,7 @@ Adapter untuk Xendit, Midtrans, dan DOKU, circuit breaker, urutan provider, dan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Di Midtrans, yang sudah ada adalah membuat dan mencari pembayaran dengan metode yang sama, tanpa refund. Provider dan metode lain belum didukung.
+> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Di Midtrans, metode dan refund yang didukung sama. Provider dan metode lain belum didukung.
 
 Server gRPC memakai mTLS dan hanya menerima `payment-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
@@ -27,6 +27,8 @@ DANA di Midtrans hanya tersedia lewat [BI-SNAP](https://docs.midtrans.com/refere
 Permintaan create ke provider dikirim tepat satu kali. Hasil yang tidak jelas, misalnya timeout atau 5xx, dijawab `OUTCOME_AMBIGUOUS` supaya pemanggil mencari transaksinya dulu.
 
 Refund juga dikirim tepat satu kali. Penolakan `REFUND_IN_PROGRESS` dan `INELIGIBLE_TRANSACTION` dijawab `OUTCOME_AMBIGUOUS`, karena Xendit memakainya juga saat refund lain masih berjalan. Refund membutuhkan ID pembayaran berawalan `py-`, yang diambil dari permintaan pembayarannya. ID itu bisa belum ada sesaat setelah pembayaran lunas. [Xendit](https://docs.xendit.co/apidocs/create-refund) tidak mendukung refund untuk VA dan OVO sekali bayar.
+
+Refund QRIS, DANA, dan ShopeePay di Midtrans memakai [`/v2/{id}/refund`](https://docs.midtrans.com/reference/refund-transaction), dengan `reference_id` refund sebagai `refund_key`. Refund yang jawabannya hilang dicari di `refunds` pada API status. Midtrans hanya mencatat refund yang sudah disetujuinya, jadi refund di daftar itu dilaporkan sebagai `SUCCEEDED`, walaupun bank bisa butuh beberapa hari untuk mengirim uangnya. Kode 406 dijawab `OUTCOME_AMBIGUOUS`, karena berarti `refund_key` itu sudah dipakai. Semua ini dibuat dari dokumentasi. Yang terbukti di sandbox hanya penolakannya: 404, 412, 414, dan 418. Refund yang berhasil **belum diuji**, karena tidak ada pembayaran di sandbox kami yang bisa dibayar dan di-refund.
 
 `DATABASE_URL` harus menunjuk ke database `payment_provider` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
 

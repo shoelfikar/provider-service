@@ -202,16 +202,6 @@ func (c *Client) status(ctx context.Context, id, referenceID string) (*providerv
 	return t, nil
 }
 
-// FindRefunds and Refund are never called, because support.Refunds does not
-// have Midtrans yet.
-func (*Client) FindRefunds(context.Context, string, string) (string, []*providerv1.Refund, error) {
-	return "", nil, errors.New("refunds at midtrans are not supported")
-}
-
-func (*Client) Refund(context.Context, *providerv1.CreateRefundRequest) *providerv1.CreateRefundResponse {
-	return &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}
-}
-
 func (c *Client) send(ctx context.Context, timeout time.Duration, name string, req *http.Request) (int, []byte, bool, error) {
 	req.SetBasicAuth(c.key, "")
 	req.Header.Set("Accept", "application/json")
