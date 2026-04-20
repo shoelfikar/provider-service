@@ -12,6 +12,7 @@ import (
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 
+	"github.com/shoelfikar/provider-service/internal/midtrans"
 	"github.com/shoelfikar/provider-service/internal/xendit"
 )
 
@@ -121,14 +122,17 @@ func TestRefunds(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
 	defer srv.Close()
 	s := &service{adapters: map[commonv1.Provider]adapter{xenditID: xendit.New(srv.URL, "test-key")}}
+	s.adapters[midtransID] = midtrans.New(srv.URL, "test-key", nil)
 	find := &providerv1.FindRefundsRequest{Provider: xenditID, Method: qris, ReferenceId: "ref1", ProviderTransactionId: "pr-1"}
 	if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.Aborted {
 		t.Errorf("provider down: got %v", err)
 	}
-	for _, m := range []commonv1.Method{commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO} {
-		find.Method = m
-		if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.FailedPrecondition {
-			t.Errorf("%s: got %v", m, err)
+	for _, p := range []commonv1.Provider{xenditID, midtransID} {
+		for _, m := range []commonv1.Method{commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO} {
+			find.Provider, find.Method = p, m
+			if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.FailedPrecondition {
+				t.Errorf("%s %s: got %v", p, m, err)
+			}
 		}
 	}
 	for _, tt := range []struct {
@@ -137,6 +141,8 @@ func TestRefunds(t *testing.T) {
 	}{
 		{func(*providerv1.CreateRefundRequest) {}, providerv1.Outcome_OUTCOME_AMBIGUOUS},
 		{func(r *providerv1.CreateRefundRequest) { r.Method = commonv1.Method_METHOD_VA }, providerv1.Outcome_OUTCOME_NOT_SENT},
+		{func(r *providerv1.CreateRefundRequest) { r.Provider = midtransID }, providerv1.Outcome_OUTCOME_AMBIGUOUS},
+		{func(r *providerv1.CreateRefundRequest) { r.Provider, r.Method = midtransID, commonv1.Method_METHOD_VA }, providerv1.Outcome_OUTCOME_NOT_SENT},
 		{func(r *providerv1.CreateRefundRequest) { r.Provider = commonv1.Provider_PROVIDER_DOKU }, providerv1.Outcome_OUTCOME_NOT_SENT},
 		{func(r *providerv1.CreateRefundRequest) { r.ProviderPaymentId = "" }, providerv1.Outcome_OUTCOME_NOT_SENT},
 		{func(r *providerv1.CreateRefundRequest) { r.AmountIdr = 0 }, providerv1.Outcome_OUTCOME_NOT_SENT},
