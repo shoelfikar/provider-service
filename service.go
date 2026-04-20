@@ -18,7 +18,7 @@ import (
 type adapter interface {
 	Supports(commonv1.Method) bool
 	Create(context.Context, *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse
-	Find(ctx context.Context, m commonv1.Method, referenceID string) ([]*providerv1.Transaction, error)
+	Find(ctx context.Context, m commonv1.Method, referenceID, transactionID string) ([]*providerv1.Transaction, error)
 	FindRefunds(ctx context.Context, transactionID, referenceID string) (paymentID string, found []*providerv1.Refund, err error)
 	Refund(context.Context, *providerv1.CreateRefundRequest) *providerv1.CreateRefundResponse
 }
@@ -77,7 +77,7 @@ func (s *service) FindTransactions(ctx context.Context, r *providerv1.FindTransa
 		return nil, status.Errorf(codes.InvalidArgument, "cannot search for %s at %s", r.GetMethod(), r.GetProvider())
 	}
 	ctx = telemetry.With(ctx, "reference_id", r.GetReferenceId())
-	found, err := a.Find(ctx, r.GetMethod(), r.GetReferenceId())
+	found, err := a.Find(ctx, r.GetMethod(), r.GetReferenceId(), r.GetProviderTransactionId())
 	if err != nil {
 		slog.WarnContext(ctx, "search failed", "err", err)
 		// Not Unavailable: payment-service would then stop reading Kafka until the

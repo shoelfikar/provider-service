@@ -36,7 +36,7 @@ func (f fake) Create(context.Context, *providerv1.CreateTransactionRequest) *pro
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_REJECTED, ProviderCode: f.name}
 }
 
-func (f fake) Find(context.Context, commonv1.Method, string) ([]*providerv1.Transaction, error) {
+func (f fake) Find(context.Context, commonv1.Method, string, string) ([]*providerv1.Transaction, error) {
 	return []*providerv1.Transaction{{ProviderTransactionId: f.name}}, nil
 }
 

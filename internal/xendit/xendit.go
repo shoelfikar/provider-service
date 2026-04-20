@@ -147,8 +147,9 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 // Find returns an empty list only if Xendit says that it has nothing.
 //
 // Payments API v3 cannot search by reference, but this older list also has the
-// payments of v3.
-func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID string) ([]*providerv1.Transaction, error) {
+// payments of v3. It has every payment of the reference, so nothing else is
+// needed to find one.
+func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID, _ string) ([]*providerv1.Transaction, error) {
 	code, answer, _, err := c.send(ctx, c.findTimeout, http.MethodGet, "/payment_requests?reference_id="+url.QueryEscape(referenceID), nil)
 	if err != nil {
 		return nil, err

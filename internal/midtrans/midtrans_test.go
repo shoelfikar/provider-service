@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -182,7 +183,7 @@ func TestCreateFailures(t *testing.T) {
 			c.createTimeout = 200 * time.Millisecond
 			// net/http repeats some requests, but only on a connection that it has
 			// used before.
-			if _, err := c.Find(t.Context(), va, "ref1"); err != nil {
+			if _, err := c.Find(t.Context(), va, "ref1", ""); err != nil {
 				t.Fatal(err)
 			}
 			got := c.Create(t.Context(), request(va))
@@ -245,22 +246,56 @@ func TestFind(t *testing.T) {
 			})
 			want := proto.CloneOf(pending)
 			want.Status, want.PaidAt = tt.want, tt.paidAt
-			if got, err := c.Find(t.Context(), va, "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
+			if got, err := c.Find(t.Context(), va, "ref1", ""); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
 				t.Errorf("got %v, %v, want %v", got, err, want)
 			}
 		})
 	}
 
 	c, _ := server(t, answer(200, foundQRIS))
-	if got, err := c.Find(t.Context(), qris, "ref1"); err != nil || len(got) != 1 || got[0].Status != waiting || got[0].Instruction != nil {
+	if got, err := c.Find(t.Context(), qris, "ref1", ""); err != nil || len(got) != 1 || got[0].Status != waiting || got[0].Instruction != nil {
 		t.Errorf("E35 QRIS without its code: got %v, %v", got, err)
 	}
 	for _, code := range []int{200, 404} {
 		c, _ := server(t, answer(code, nothing))
-		if got, err := c.Find(t.Context(), va, "ref1"); err != nil || len(got) != 0 {
+		if got, err := c.Find(t.Context(), va, "ref1", ""); err != nil || len(got) != 0 {
 			t.Errorf("E30 nothing with HTTP %d: got %v, %v", code, got, err)
 		}
 	}
+
+	t.Run("E37 another payment of the reference", func(t *testing.T) {
+		second := strings.Replace(with("200", "settlement"), "tx-1", "tx-2", 1)
+		for name, tt := range map[string]struct {
+			id, answer string
+			want       []string // nil for an error
+			searches   int32
+		}{
+			"known":                   {"tx-1", second, []string{"tx-1"}, 1},
+			"other":                   {"tx-2", second, []string{"tx-1", "tx-2"}, 2},
+			"made up":                 {"tx-3", nothing, []string{"tx-1"}, 2},
+			"of another reference":    {"tx-2", strings.Replace(second, "ref1", "ref2", 1), nil, 2},
+			"the second search fails": {"tx-2", `{"status_code":"500"}`, nil, 2},
+		} {
+			c, hits := server(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v2/ref1/status" {
+					answer(200, created)(w, r)
+					return
+				}
+				if r.URL.Path != "/v2/"+tt.id+"/status" {
+					t.Errorf("%s: got %s", name, r.URL)
+				}
+				answer(200, tt.answer)(w, r)
+			})
+			var ids []string
+			got, err := c.Find(t.Context(), va, "ref1", tt.id)
+			for _, g := range got {
+				ids = append(ids, g.GetProviderTransactionId())
+			}
+			if (err != nil) != (tt.want == nil) || !slices.Equal(ids, tt.want) || hits.Load() != tt.searches {
+				t.Errorf("%s: got %v, %v after %d searches", name, ids, err, hits.Load())
+			}
+		}
+	})
 
 	// None of these may look like an empty list, because that ends an attempt.
 	for name, handle := range map[string]http.HandlerFunc{
@@ -278,7 +313,7 @@ func TestFind(t *testing.T) {
 		t.Run("E33 "+name, func(t *testing.T) {
 			c, _ := server(t, handle)
 			c.findTimeout = 200 * time.Millisecond
-			if got, err := c.Find(t.Context(), va, "ref1"); err == nil {
+			if got, err := c.Find(t.Context(), va, "ref1", ""); err == nil {
 				t.Errorf("got %v without an error", got)
 			}
 		})
