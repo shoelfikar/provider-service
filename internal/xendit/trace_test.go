@@ -62,7 +62,7 @@ func TestSpans(t *testing.T) {
 	t.Run("search", func(t *testing.T) {
 		spans.Reset()
 		c, _ := server(t, answer(http.StatusOK, `{"data":[],"has_more":false}`))
-		if _, err := c.Find(t.Context(), commonv1.Method_METHOD_QRIS, "ref1"); err != nil {
+		if _, err := c.Find(t.Context(), commonv1.Method_METHOD_QRIS, "ref1", ""); err != nil {
 			t.Fatal(err)
 		}
 		// A name with the reference would give every payment its own operation.

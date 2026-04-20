@@ -119,12 +119,36 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: t}
 }
 
-// Find returns an empty list only if Midtrans says that it has nothing. It never
-// has more than one payment, also if the reference has several (E37), and a
+// Find returns an empty list only if Midtrans says that it has nothing. A
+// reference can have several payments, but a search by it only gives the last
+// one, so the payment of a webhook also needs a search by its own ID (E37). A
 // payment by QRIS comes without its code (E35).
+func (c *Client) Find(ctx context.Context, _ commonv1.Method, referenceID, transactionID string) ([]*providerv1.Transaction, error) {
+	var found []*providerv1.Transaction
+	t, err := c.status(ctx, referenceID, referenceID)
+	if err != nil {
+		return nil, err
+	}
+	if t != nil {
+		found = append(found, t)
+	}
+	if transactionID == "" || t.GetProviderTransactionId() == transactionID {
+		return found, nil
+	}
+	if t, err = c.status(ctx, transactionID, referenceID); err != nil {
+		return nil, err
+	}
+	if t != nil {
+		found = append(found, t)
+	}
+	return found, nil
+}
+
+// status takes the ID of a payment or its reference. It returns nil if Midtrans
+// has no such payment.
 // https://docs.midtrans.com/reference/get-transaction-status
-func (c *Client) Find(ctx context.Context, _ commonv1.Method, referenceID string) ([]*providerv1.Transaction, error) {
-	req, err := http.NewRequest(http.MethodGet, c.address+"/v2/"+url.PathEscape(referenceID)+"/status", nil)
+func (c *Client) status(ctx context.Context, id, referenceID string) (*providerv1.Transaction, error) {
+	req, err := http.NewRequest(http.MethodGet, c.address+"/v2/"+url.PathEscape(id)+"/status", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +171,7 @@ func (c *Client) Find(ctx context.Context, _ commonv1.Method, referenceID string
 	if err != nil {
 		return nil, fmt.Errorf("midtrans search: %w", err)
 	}
-	return []*providerv1.Transaction{t}, nil
+	return t, nil
 }
 
 // FindRefunds and Refund are never called, because support.Refunds does not

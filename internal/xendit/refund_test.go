@@ -97,7 +97,7 @@ func TestRefundFailures(t *testing.T) {
 			})
 			c.createTimeout = 200 * time.Millisecond
 			// net/http may repeat a request on a connection that it has used before.
-			if _, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err != nil {
+			if _, err := c.Find(t.Context(), request.GetMethod(), "ref1", ""); err != nil {
 				t.Fatal(err)
 			}
 			got := c.Refund(t.Context(), refundRequest)
