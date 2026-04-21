@@ -4,7 +4,7 @@ Adapter untuk Xendit, Midtrans, dan DOKU, circuit breaker, urutan provider, dan 
 
 Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
 
-> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Di Midtrans, metode dan refund yang didukung sama. Provider dan metode lain belum didukung.
+> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`, serta refund untuk QRIS, DANA, dan ShopeePay. Di Midtrans, metode dan refund yang didukung sama. Di DOKU, yang sudah ada adalah membuat dan mencari pembayaran VA BCA, DANA, dan ShopeePay, tanpa refund.
 
 Server gRPC memakai mTLS dan hanya menerima `payment-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
 
@@ -23,6 +23,10 @@ Midtrans hanya bisa dipanggil di alamat sandbox-nya. Penolakannya sering datang 
 OVO, DANA, dan ShopeePay lewat Midtrans dibuat dari dokumentasi dan **belum diuji** sampai lunas, karena metodenya belum aktif di akun sandbox kami. Yang sudah terbukti di sandbox hanya penolakannya: 402 untuk OVO dan ShopeePay, dan 401 untuk DANA. Masa bayar [OVO](https://docs.midtrans.com/reference/ewallet-ovo) selalu 65 detik.
 
 DANA di Midtrans hanya tersedia lewat [BI-SNAP](https://docs.midtrans.com/reference/direct-debit-api-gopay), yang punya alamat dan kredensial sendiri: `MIDTRANS_BI_SNAP_CLIENT_ID`, `MIDTRANS_BI_SNAP_CLIENT_SECRET`, `MIDTRANS_BI_SNAP_PARTNER_ID`, dan `MIDTRANS_PRIVATE_KEY`. Isi semuanya atau kosongkan semuanya. Tanpa kredensial itu, DANA tidak pernah dikirim ke Midtrans. Private key ditulis sebagai PKCS #8 dalam satu baris base64, tanpa baris awal dan akhir PEM. Kredensial BI-SNAP tidak menunjukkan apakah ia live atau sandbox, jadi alamat sandbox ditulis tetap di kode. Notifikasi BI-SNAP belum diterima, sehingga pembayaran DANA hanya diketahui lunas lewat pencarian.
+
+DOKU memakai [SNAP](https://docs.doku.com/developers/accept-payments/direct-api/snap/integration-guide/e-wallet/dana.md) untuk membuat pembayaran, dengan `DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, dan `DOKU_PRIVATE_KEY`. Isi ketiganya atau kosongkan ketiganya. Kredensialnya tidak menunjukkan apakah ia live atau sandbox, jadi alamat sandbox ditulis tetap di kode. ID transaksi di DOKU adalah `X-EXTERNAL-ID` yang kami kirim, yaitu `provider_key`. Webhook DOKU belum diterima, sehingga pembayaran hanya diketahui lunas lewat pencarian. Kode 409, dan 404 dengan kode `4042718`, dijawab `OUTCOME_AMBIGUOUS`, karena `reference_id` itu sudah punya pembayaran. Sandbox DOKU menolak DANA dan ShopeePay sebesar tepat Rp20.000.000.
+
+Status DANA dan ShopeePay di sandbox DOKU tidak selalu benar. Setelah batas waktunya lewat, sandbox bisa menyatakan pembayaran yang tidak dibayar sebagai `SUCCESS`, di kedua API status dan di webhook. Karena itu service ini juga membaca `service_code` di [API status non-SNAP](https://docs.doku.com/developers/get-started-with-doku-api/check-status-api/non-snap.md). Kode 56 dan 58 dihitung lunas. Kode 55 muncul untuk pembayaran yang tidak dibayar, tetapi juga untuk dua pembayaran yang dibayar lewat tautan ganda, jadi kode itu tidak dihitung lunas dan hanya dicatat di log. Akibatnya, uang yang baru diketahui DOKU lewat kode 55 tidak melunasi pesanan dan harus diperiksa manual. Arti kode itu disimpulkan dari 21 pembayaran di sandbox, bukan dari dokumentasi, jadi tanyakan ke DOKU sebelum memakai kunci produksi.
 
 Permintaan create ke provider dikirim tepat satu kali. Hasil yang tidak jelas, misalnya timeout atau 5xx, dijawab `OUTCOME_AMBIGUOUS` supaya pemanggil mencari transaksinya dulu.
 

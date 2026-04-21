@@ -11,6 +11,7 @@ import (
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	"github.com/shoelfikar/payment-shared/kit/config"
 
+	"github.com/shoelfikar/provider-service/internal/doku"
 	"github.com/shoelfikar/provider-service/internal/midtrans"
 	"github.com/shoelfikar/provider-service/internal/xendit"
 )
@@ -34,27 +35,43 @@ func newAdapters() (map[commonv1.Provider]adapter, error) {
 		}
 		adapters[commonv1.Provider_PROVIDER_MIDTRANS] = midtrans.New(midtrans.Address, key, dana)
 	}
+	v, err := credentials("doku", "DOKU_CLIENT_ID", "DOKU_SECRET_KEY", "DOKU_PRIVATE_KEY")
+	if err != nil {
+		return nil, err
+	}
+	if v != nil {
+		if adapters[commonv1.Provider_PROVIDER_DOKU], err = doku.New(doku.Address, v[0], v[1], v[2]); err != nil {
+			return nil, err
+		}
+	}
 	return adapters, nil
 }
 
 // midtransDANA returns nil if there are no credentials for BI-SNAP. They do not
 // show whether they are live, so only the address keeps us in the sandbox.
 func midtransDANA() (*midtrans.DANA, error) {
+	v, err := credentials("DANA at midtrans", "MIDTRANS_BI_SNAP_CLIENT_ID", "MIDTRANS_BI_SNAP_CLIENT_SECRET", "MIDTRANS_BI_SNAP_PARTNER_ID", "MIDTRANS_PRIVATE_KEY")
+	if v == nil {
+		return nil, err
+	}
+	return midtrans.NewDANA(midtrans.DANAAddress, v[0], v[1], v[2], v[3])
+}
+
+// credentials returns nil if none of the variables is set. A part of them is an
+// error.
+func credentials(what string, names ...string) ([]string, error) {
 	var values, missing []string
-	for _, name := range []string{"MIDTRANS_BI_SNAP_CLIENT_ID", "MIDTRANS_BI_SNAP_CLIENT_SECRET", "MIDTRANS_BI_SNAP_PARTNER_ID", "MIDTRANS_PRIVATE_KEY"} {
+	for _, name := range names {
 		if v := os.Getenv(name); v != "" {
 			values = append(values, v)
 		} else {
 			missing = append(missing, name)
 		}
 	}
-	if len(values) == 0 {
-		return nil, nil
+	if len(values) > 0 && len(missing) > 0 {
+		return nil, fmt.Errorf("%s also needs %s", what, strings.Join(missing, ", "))
 	}
-	if len(missing) > 0 {
-		return nil, fmt.Errorf("DANA at midtrans also needs %s", strings.Join(missing, ", "))
-	}
-	return midtrans.NewDANA(midtrans.DANAAddress, values[0], values[1], values[2], values[3])
+	return values, nil
 }
 
 // providerOrders reads PROVIDERS_QRIS and the same variable of every other
