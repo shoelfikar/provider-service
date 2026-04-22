@@ -25,6 +25,8 @@ import (
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
+
+	"github.com/shoelfikar/provider-service/internal/snap"
 )
 
 // These are from the docs, because our account cannot make a DANA payment. The
@@ -116,7 +118,7 @@ func TestCreateDANA(t *testing.T) {
 				URLs        []struct{ URL, Type, IsDeeplink string }
 				Options     []struct {
 					PayMethod, PayOption string
-					TransAmount          snapMoney
+					TransAmount          snap.Money
 				} `json:"payOptionDetails"`
 			}
 			body, _ := io.ReadAll(r.Body)
@@ -130,7 +132,7 @@ func TestCreateDANA(t *testing.T) {
 			if len(in.URLs) != 1 || in.URLs[0] != (struct{ URL, Type, IsDeeplink string }{"https://pay.example/kembali", "PAY_RETURN", "N"}) {
 				t.Errorf("%s: got %+v", name, in.URLs)
 			}
-			if len(in.Options) != 1 || in.Options[0].PayMethod != "DANA" || in.Options[0].PayOption != "DANA" || in.Options[0].TransAmount != (snapMoney{"10000.00", "IDR"}) {
+			if len(in.Options) != 1 || in.Options[0].PayMethod != "DANA" || in.Options[0].PayOption != "DANA" || in.Options[0].TransAmount != snap.IDR(10000) {
 				t.Errorf("%s: got %+v", name, in.Options)
 			}
 			validUpTo, _ = time.Parse(time.RFC3339, in.Until)
@@ -239,10 +241,11 @@ func TestToken(t *testing.T) {
 		token http.HandlerFunc
 		code  string
 	}{
-		"refused":         {answer(401, `{"responseCode":"4017300","responseMessage":"Unauthorized. Signature"}`), "4017300"},
-		"500":             {answer(500, `<html>`), "HTTP 500"},
-		"no token":        {answer(200, `{"responseCode":"2007300"}`), "2007300"},
-		"connection lost": {cut, ""},
+		"refused":          {answer(401, `{"responseCode":"4017300","responseMessage":"Unauthorized. Signature"}`), "4017300"},
+		"500":              {answer(500, `<html>`), "HTTP 500"},
+		"500 with a token": {answer(500, `{"responseCode":"5007300","accessToken":"token-1","expiresIn":900}`), "5007300"},
+		"no token":         {answer(200, `{"responseCode":"2007300"}`), "2007300"},
+		"connection lost":  {cut, ""},
 	} {
 		s := &snapServer{token: tt.token}
 		c := s.client(t, ok)

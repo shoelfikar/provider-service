@@ -37,7 +37,15 @@ func TestProviderOrders(t *testing.T) {
 	}
 }
 
-func TestMidtransDANA(t *testing.T) {
+// clearSNAP removes what the developer has in the environment.
+func clearSNAP(t *testing.T) {
+	for _, name := range []string{"MIDTRANS_BI_SNAP_CLIENT_ID", "MIDTRANS_BI_SNAP_CLIENT_SECRET", "MIDTRANS_BI_SNAP_PARTNER_ID", "MIDTRANS_PRIVATE_KEY",
+		"DOKU_CLIENT_ID", "DOKU_SECRET_KEY", "DOKU_PRIVATE_KEY"} {
+		t.Setenv(name, "")
+	}
+}
+
+func privateKey(t *testing.T) string {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +54,45 @@ func TestMidtransDANA(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	good := base64.StdEncoding.EncodeToString(der)
+	return base64.StdEncoding.EncodeToString(der)
+}
+
+func TestDOKU(t *testing.T) {
+	clearSNAP(t)
+	good := privateKey(t)
+	t.Setenv("XENDIT_SECRET_KEY", "xnd_development_topsecret")
+	for _, tt := range []struct {
+		name            string
+		id, secret, key string
+		doku            bool
+		want            string // in the error
+	}{
+		{"nothing", "", "", "", false, ""},
+		{"everything", "id", "topsecret", good, true, ""},
+		{"no ID", "", "topsecret", good, false, "DOKU_CLIENT_ID"},
+		{"no secret", "id", "", good, false, "DOKU_SECRET_KEY"},
+		{"no key", "id", "topsecret", "", false, "DOKU_PRIVATE_KEY"},
+		{"a broken key", "id", "topsecret", "topsecret!", false, "doku is not base64"},
+	} {
+		t.Setenv("DOKU_CLIENT_ID", tt.id)
+		t.Setenv("DOKU_SECRET_KEY", tt.secret)
+		t.Setenv("DOKU_PRIVATE_KEY", tt.key)
+		got, err := newAdapters()
+		if tt.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "topsecret") {
+				t.Errorf("%s: got %v", tt.name, err)
+			}
+			continue
+		}
+		if err != nil || got[xenditID] == nil || (got[dokuID] != nil) != tt.doku {
+			t.Errorf("%s: got %v, %v", tt.name, got, err)
+		}
+	}
+}
+
+func TestMidtransDANA(t *testing.T) {
+	clearSNAP(t)
+	good := privateKey(t)
 	for _, tt := range []struct {
 		name                string
 		id, secret, partner string
@@ -81,10 +127,7 @@ func TestMidtransDANA(t *testing.T) {
 }
 
 func TestNewAdapters(t *testing.T) {
-	for _, name := range []string{"CLIENT_ID", "CLIENT_SECRET", "PARTNER_ID"} {
-		t.Setenv("MIDTRANS_BI_SNAP_"+name, "")
-	}
-	t.Setenv("MIDTRANS_PRIVATE_KEY", "")
+	clearSNAP(t)
 	for _, tt := range []struct {
 		xendit, midtrans string
 		ok               bool
