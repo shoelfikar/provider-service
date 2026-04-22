@@ -361,7 +361,7 @@ func TestFindWallet(t *testing.T) {
 		{"SUCCESS", "56", paid},
 		{"SUCCESS", "58", paid},
 		{"REFUNDED", "58", paid},
-		// The customer may not have paid these (E95).
+		// The customer may not have paid these (E96).
 		{"SUCCESS", "55", strange},
 		{"SUCCESS", "54", strange},
 		{"SUCCESS", "", strange},

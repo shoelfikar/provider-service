@@ -256,7 +256,7 @@ func (c *Client) order(ctx context.Context, m commonv1.Method, id, referenceID s
 		// one. Some time after a payment is due, DOKU asks the wallet by itself,
 		// which is 55. The sandbox then also calls unpaid payments a success, in
 		// SNAP and in a webhook too. So 55 does not tell whether the customer paid
-		// (E95).
+		// (E96).
 		if code := p.Transaction.Code; code != "56" && code != "58" {
 			slog.WarnContext(ctx, "doku calls a payment a success without word from the wallet, so it does not count", "service_code", code, "transaction_id", t.ProviderTransactionId)
 			break
