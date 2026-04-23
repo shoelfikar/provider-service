@@ -39,8 +39,13 @@ func newAdapters() (map[commonv1.Provider]adapter, error) {
 	if err != nil {
 		return nil, err
 	}
+	ids, err := credentials("QRIS at doku", "DOKU_QRIS_MERCHANT_ID", "DOKU_QRIS_TERMINAL_ID")
+	if err != nil {
+		return nil, err
+	}
 	if v != nil {
-		if adapters[commonv1.Provider_PROVIDER_DOKU], err = doku.New(doku.Address, v[0], v[1], v[2]); err != nil {
+		ids = append(ids, "", "") // without them, both are empty
+		if adapters[commonv1.Provider_PROVIDER_DOKU], err = doku.New(doku.Address, v[0], v[1], v[2], ids[0], ids[1]); err != nil {
 			return nil, err
 		}
 	}

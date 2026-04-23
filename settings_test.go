@@ -5,11 +5,13 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 )
 
 func TestProviderOrders(t *testing.T) {
@@ -40,7 +42,7 @@ func TestProviderOrders(t *testing.T) {
 // clearSNAP removes what the developer has in the environment.
 func clearSNAP(t *testing.T) {
 	for _, name := range []string{"MIDTRANS_BI_SNAP_CLIENT_ID", "MIDTRANS_BI_SNAP_CLIENT_SECRET", "MIDTRANS_BI_SNAP_PARTNER_ID", "MIDTRANS_PRIVATE_KEY",
-		"DOKU_CLIENT_ID", "DOKU_SECRET_KEY", "DOKU_PRIVATE_KEY"} {
+		"DOKU_CLIENT_ID", "DOKU_SECRET_KEY", "DOKU_PRIVATE_KEY", "DOKU_QRIS_MERCHANT_ID", "DOKU_QRIS_TERMINAL_ID"} {
 		t.Setenv(name, "")
 	}
 }
@@ -86,6 +88,55 @@ func TestDOKU(t *testing.T) {
 		}
 		if err != nil || got[xenditID] == nil || (got[dokuID] != nil) != tt.doku {
 			t.Errorf("%s: got %v, %v", tt.name, got, err)
+		}
+	}
+}
+
+func TestDOKUQRIS(t *testing.T) {
+	clearSNAP(t)
+	t.Setenv("XENDIT_SECRET_KEY", "xnd_development_topsecret")
+	good := privateKey(t)
+	for _, tt := range []struct {
+		name               string
+		client             string // empty means no credentials for DOKU at all
+		merchant, terminal string
+		first              commonv1.Provider // for QRIS
+		want               string            // in the error
+	}{
+		{"no IDs", "id", "", "", xenditID, ""},
+		{"both IDs", "id", "merchant", "terminal", dokuID, ""},
+		{"no terminal", "id", "topsecret", "", 0, "DOKU_QRIS_TERMINAL_ID"},
+		{"no merchant", "id", "", "topsecret", 0, "DOKU_QRIS_MERCHANT_ID"},
+		{"a part without DOKU", "", "topsecret", "", 0, "DOKU_QRIS_TERMINAL_ID"},
+		{"IDs without DOKU", "", "merchant", "terminal", xenditID, ""},
+	} {
+		secret, key := "topsecret", good
+		if tt.client == "" {
+			secret, key = "", ""
+		}
+		t.Setenv("DOKU_CLIENT_ID", tt.client)
+		t.Setenv("DOKU_SECRET_KEY", secret)
+		t.Setenv("DOKU_PRIVATE_KEY", key)
+		t.Setenv("DOKU_QRIS_MERCHANT_ID", tt.merchant)
+		t.Setenv("DOKU_QRIS_TERMINAL_ID", tt.terminal)
+		got, err := newAdapters()
+		if tt.want != "" {
+			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "topsecret") {
+				t.Errorf("%s: got %v", tt.name, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		s := &service{adapters: got, orders: map[commonv1.Method][]commonv1.Provider{qris: {dokuID, xenditID}, va: {dokuID, xenditID}}}
+		chosen, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: qris})
+		if err != nil || chosen.GetProvider() != tt.first {
+			t.Errorf("%s: got %v, %v", tt.name, chosen, err)
+		}
+		// Only Create shows which ID is which, and it would call DOKU.
+		if tt.first == dokuID && !strings.Contains(fmt.Sprintf("%+v", got[dokuID]), "merchantID:merchant terminalID:terminal ") {
+			t.Errorf("%s: the IDs are mixed up", tt.name)
 		}
 	}
 }

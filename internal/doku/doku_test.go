@@ -34,7 +34,9 @@ const (
 	createdVA = `{"responseCode":"2002700","responseMessage":"Successful","virtualAccountData":{"partnerServiceId":"   19008","customerNo":"90000211732",
 		"virtualAccountNo":"   1900890000211732","trxId":"ref1","totalAmount":{"value":"10000.00","currency":"IDR"},"expiredDate":"2026-12-28T19:30:52+07:00"}}`
 	createdWallet = `{"responseCode":"2005400","responseMessage":"Successful","referenceNo":"doku-1","webRedirectUrl":"https://wallet.example/pay?token=1"}`
-	foundVA       = `{"order":{"invoice_number":"ref1","amount":10000},"transaction":{"status":"PENDING","original_request_id":"key1"},"acquirer":{"id":"BCA"},
+	// Not an answer of the sandbox, but made from the docs, as all of QRIS.
+	createdQR = `{"responseCode":"2004700","responseMessage":"Successful","referenceNo":"doku-1","partnerReferenceNo":"ref1","qrContent":"000201qr","terminalId":"terminal"}`
+	foundVA   = `{"order":{"invoice_number":"ref1","amount":10000},"transaction":{"status":"PENDING","original_request_id":"key1"},"acquirer":{"id":"BCA"},
 		"virtual_account_info":{"virtual_account_number":"1900890000211732","created_date":"20261227195909","expired_date":"20261228195908","reusable_status":false}}`
 	// The date is there before the customer pays.
 	foundWallet = `{"order":{"invoice_number":"ref1","amount":10000.0},"transaction":{"status":"PENDING","type":"SALE","date":"2026-12-27T12:59:05Z",
@@ -46,6 +48,7 @@ const (
 
 	createVA     = "/virtual-accounts/bi-snap-va/v1.1/transfer-va/create-va"
 	createWallet = "/direct-debit/core/v1/debit/payment-host-to-host"
+	createQR     = "/snap-adapter/b2b/v1.0/qr/qr-mpm-generate"
 	settle       = "/orders/v1.0/debit/status"
 	findOrder    = "/orders/v1/status/"
 
@@ -54,6 +57,7 @@ const (
 	rejected  = providerv1.Outcome_OUTCOME_REJECTED
 	ambiguous = providerv1.Outcome_OUTCOME_AMBIGUOUS
 	va        = commonv1.Method_METHOD_VA
+	qris      = commonv1.Method_METHOD_QRIS
 	dana      = commonv1.Method_METHOD_DANA
 	shopeepay = commonv1.Method_METHOD_SHOPEEPAY
 
@@ -143,7 +147,7 @@ func client(t *testing.T, address string) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := New(address, "client", "secret", base64.StdEncoding.EncodeToString(der))
+	c, err := New(address, "client", "secret", base64.StdEncoding.EncodeToString(der), "merchant", "terminal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,10 +164,14 @@ func number(n string) *commonv1.Instruction {
 
 func TestSupports(t *testing.T) {
 	c := client(t, "")
-	for n := range commonv1.Method_name {
-		m := commonv1.Method(n)
-		if got, want := c.Supports(m), m == va || m == ovo || m == dana || m == shopeepay; got != want {
-			t.Errorf("%s: got %v", m, got)
+	for _, ids := range [][2]string{{"", ""}, {"merchant", ""}, {"", "terminal"}, {"merchant", "terminal"}} {
+		c.merchantID, c.terminalID = ids[0], ids[1]
+		both := ids[0] != "" && ids[1] != ""
+		for n := range commonv1.Method_name {
+			m := commonv1.Method(n)
+			if got, want := c.Supports(m), m == va || m == ovo || m == dana || m == shopeepay || m == qris && both; got != want {
+				t.Errorf("%s with %q: got %v", m, ids, got)
+			}
 		}
 	}
 }
@@ -171,6 +179,7 @@ func TestSupports(t *testing.T) {
 func TestCreate(t *testing.T) {
 	const wallet = `{"additionalInfo":{"channel":"CHANNEL","orderTitle":"Payment"},"amount":{"value":"10000.00","currency":"IDR"},"partnerReferenceNo":"ref1",` +
 		`"pointOfInitiation":"mweb","urlParam":[{"isDeepLink":"N","type":"PAY_RETURN","url":"https://pay.example/kembali?a=1&b=2"}],"validUpTo":"TIME"}`
+	qr := &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: "000201qr"}}
 	for _, tt := range []struct {
 		name         string
 		method       commonv1.Method
@@ -178,24 +187,29 @@ func TestCreate(t *testing.T) {
 		path, body   string
 		answer       string
 		want         *commonv1.Instruction
+		id           string
 	}{
 		{"VA", va, 48 * time.Hour, 48 * time.Hour, createVA,
 			`{"additionalInfo":{"channel":"VIRTUAL_ACCOUNT_BCA","virtualAccountConfig":{"reusableStatus":false}},"customerNo":"9","expiredDate":"TIME",` +
 				`"partnerServiceId":"   19008","totalAmount":{"value":"10000.00","currency":"IDR"},"trxId":"ref1","virtualAccountName":"Payment Gateway",` +
-				`"virtualAccountNo":"   190089","virtualAccountTrxType":"C"}`, createdVA, number("1900890000211732")},
-		{"DANA", dana, time.Hour, time.Hour, createWallet, strings.Replace(wallet, "CHANNEL", "EMONEY_DANA_SNAP", 1), createdWallet, redirect("https://wallet.example/pay?token=1")},
-		{"ShopeePay", shopeepay, time.Hour, time.Hour, createWallet, strings.Replace(wallet, "CHANNEL", "EMONEY_SHOPEE_PAY_SNAP", 1), createdWallet, redirect("https://wallet.example/pay?token=1")},
-		{"ShopeePay for two days", shopeepay, 48 * time.Hour, 24 * time.Hour, createWallet, strings.Replace(wallet, "CHANNEL", "EMONEY_SHOPEE_PAY_SNAP", 1), createdWallet, redirect("https://wallet.example/pay?token=1")},
+				`"virtualAccountNo":"   190089","virtualAccountTrxType":"C"}`, createdVA, number("1900890000211732"), "key1"},
+		// DOKU would give a code without validityPeriod 30 days.
+		{"QRIS", qris, 48 * time.Hour, 48 * time.Hour, createQR,
+			`{"additionalInfo":{"feeType":"1","postalCode":"12190"},"amount":{"value":"10000.00","currency":"IDR"},"merchantId":"merchant",` +
+				`"partnerReferenceNo":"ref1","terminalId":"terminal","validityPeriod":"TIME"}`, createdQR, qr, "doku-1"},
+		{"DANA", dana, time.Hour, time.Hour, createWallet, strings.Replace(wallet, "CHANNEL", "EMONEY_DANA_SNAP", 1), createdWallet, redirect("https://wallet.example/pay?token=1"), "key1"},
+		{"ShopeePay", shopeepay, time.Hour, time.Hour, createWallet, strings.Replace(wallet, "CHANNEL", "EMONEY_SHOPEE_PAY_SNAP", 1), createdWallet, redirect("https://wallet.example/pay?token=1"), "key1"},
+		{"ShopeePay for two days", shopeepay, 48 * time.Hour, 24 * time.Hour, createWallet, strings.Replace(wallet, "CHANNEL", "EMONEY_SHOPEE_PAY_SNAP", 1), createdWallet, redirect("https://wallet.example/pay?token=1"), "key1"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var ends time.Time
 			c, hits := server(t, func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
-				var in struct{ ExpiredDate, ValidUpTo string }
+				var in struct{ ExpiredDate, ValidUpTo, ValidityPeriod string }
 				if err := json.Unmarshal(raw, &in); err != nil {
 					t.Error(err)
 				}
-				at := in.ExpiredDate + in.ValidUpTo
+				at := in.ExpiredDate + in.ValidUpTo + in.ValidityPeriod
 				ends, _ = time.Parse(time.RFC3339, at)
 				// DOKU refuses the signature if the & is written as \u0026.
 				if want := strings.Replace(tt.body, "TIME", at, 1); r.URL.Path != tt.path || string(raw) != want || !strings.HasSuffix(at, "+07:00") {
@@ -209,7 +223,7 @@ func TestCreate(t *testing.T) {
 			r := request(tt.method)
 			r.ExpiresAt = timestamppb.New(time.Now().Add(tt.ttl))
 			got := c.Create(t.Context(), r)
-			want := &providerv1.Transaction{ProviderTransactionId: "key1", Status: waiting, AmountIdr: 10000, Instruction: tt.want, ExpiresAt: timestamppb.New(ends)}
+			want := &providerv1.Transaction{ProviderTransactionId: tt.id, Status: waiting, AmountIdr: 10000, Instruction: tt.want, ExpiresAt: timestamppb.New(ends)}
 			if got.Outcome != confirmed || !proto.Equal(got.Transaction, want) {
 				t.Errorf("got %v", got)
 			}
@@ -267,6 +281,27 @@ func TestCreateFailures(t *testing.T) {
 		{"E26 the key has a payment", va, refuse(409, "4092700"), ambiguous, "4092700"},
 		{"404 in HTML", va, answer(404, `<html>`), ambiguous, "HTTP 404"},
 		{"202", dana, refuse(202, "2025400"), ambiguous, "2025400"},
+		{"QRIS timeout", qris, hang, ambiguous, ""},
+		{"QRIS connection lost", qris, cut, ambiguous, ""},
+		{"QRIS unknown merchant", qris, refuse(404, "4044708"), rejected, "4044708"},
+		{"the code of an unknown merchant for a VA", va, refuse(404, "4044708"), ambiguous, "4044708"},
+		{"QRIS another 404", qris, refuse(404, "4044701"), ambiguous, "4044701"},
+		{"QRIS 404 in HTML", qris, answer(404, `<html>`), ambiguous, "HTTP 404"},
+		{"QRIS 500 with the code of an unknown merchant", qris, refuse(500, "4044708"), ambiguous, "4044708"},
+		{"QRIS 200 with the code of an unknown merchant", qris, refuse(200, "4044708"), ambiguous, "4044708"},
+		{"QRIS 400", qris, refuse(400, "4004701"), rejected, "4004701"},
+		{"QRIS 401", qris, refuse(401, "4014700"), rejected, "4014700"},
+		{"QRIS 403", qris, refuse(403, "4034700"), rejected, "4034700"},
+		{"QRIS 429", qris, answer(429, ``), rejected, "HTTP 429"},
+		{"QRIS 408", qris, answer(408, ``), ambiguous, "HTTP 408"},
+		{"QRIS 409", qris, refuse(409, "4094700"), ambiguous, "4094700"},
+		{"QRIS 500", qris, refuse(500, "5004700"), ambiguous, "5004700"},
+		{"QRIS no code", qris, change(createdQR, "2004700", ""), ambiguous, "HTTP 200"},
+		{"QRIS another code", qris, change(createdQR, "2004700", "2024700"), ambiguous, "2024700"},
+		{"QRIS no ID", qris, change(createdQR, "doku-1", ""), ambiguous, "2004700"},
+		{"QRIS no reference", qris, change(createdQR, `"partnerReferenceNo":"ref1",`, ""), ambiguous, "2004700"},
+		{"QRIS another reference", qris, change(createdQR, "ref1", "ref2"), ambiguous, "2004700"},
+		{"QRIS no QR string", qris, change(createdQR, "000201qr", ""), ambiguous, "2004700"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c, hits := server(t, func(w http.ResponseWriter, r *http.Request) {
