@@ -162,7 +162,7 @@ func TestSupports(t *testing.T) {
 	c := client(t, "")
 	for n := range commonv1.Method_name {
 		m := commonv1.Method(n)
-		if got, want := c.Supports(m), m == va || m == dana || m == shopeepay; got != want {
+		if got, want := c.Supports(m), m == va || m == ovo || m == dana || m == shopeepay; got != want {
 			t.Errorf("%s: got %v", m, got)
 		}
 	}

@@ -1,5 +1,5 @@
 // Package doku makes and finds payments at DOKU, by a virtual account at BCA,
-// DANA or ShopeePay.
+// OVO, DANA or ShopeePay.
 package doku
 
 import (
@@ -39,6 +39,7 @@ type Client struct {
 	address, clientID, secret  string
 	snap                       *snap.Client
 	createTimeout, findTimeout time.Duration
+	ovoTimeout                 time.Duration
 }
 
 // New takes our private key as PKCS #8 in base64.
@@ -49,6 +50,8 @@ func New(address, clientID, secret, key string) (*Client, error) {
 	}
 	return &Client{
 		address: address, clientID: clientID, secret: secret, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second,
+		// DOKU answers after 70 seconds if the customer does nothing.
+		ovoTimeout: 90 * time.Second,
 		snap: &snap.Client{
 			Provider: "doku", Address: address, TokenPath: "/authorization/v1/access-token/b2b", ClientID: clientID, Secret: secret,
 			PartnerID: clientID, ChannelID: "H2H", Key: rsaKey,
@@ -57,13 +60,16 @@ func New(address, clientID, secret, key string) (*Client, error) {
 }
 
 func (c *Client) Supports(m commonv1.Method) bool {
-	return m == commonv1.Method_METHOD_VA || m == commonv1.Method_METHOD_DANA || m == commonv1.Method_METHOD_SHOPEEPAY
+	return m != commonv1.Method_METHOD_QRIS && m != commonv1.Method_METHOD_UNSPECIFIED
 }
 
 // Create sends one create and never repeats it. The provider key is the ID of
 // the payment, because only a search tells the one that DOKU has for a virtual
 // account. DOKU makes one payment for a key, also for two creates at once.
 func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
+	if r.GetMethod() == commonv1.Method_METHOD_OVO {
+		return c.createOVO(ctx, r)
+	}
 	// The caller waits as long as for one request, so the token shares the time.
 	ctx, cancel := context.WithTimeout(ctx, c.createTimeout)
 	defer cancel()
@@ -113,11 +119,8 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 		}
 	}
 	code, answer, sent, err := c.snap.Post(ctx, path, token, r.GetProviderKey(), in)
-	if err != nil && !sent {
-		return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
-	}
 	if err != nil {
-		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", err)
+		return lost(ctx, sent, err)
 	}
 
 	var p struct {
@@ -130,10 +133,10 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 	}
 	parseErr := json.Unmarshal(answer, &p)
 	reason = cmp.Or(p.Code, fmt.Sprintf("HTTP %d", code))
-	switch code {
-	case http.StatusOK:
+	switch {
+	case code == http.StatusOK:
 	// DOKU can keep such a payment, but nobody got a number or a link to pay it.
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+	case refused(code):
 		return failed(ctx, providerv1.Outcome_OUTCOME_REJECTED, reason, nil)
 	default:
 		// Such as 409 for a key that was used, and 404 with code 4042718 for a
@@ -162,6 +165,9 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 // of a webhook also needs a search by its own ID (E37). A payment by a wallet
 // comes without its link (E29).
 func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID, transactionID string) ([]*providerv1.Transaction, error) {
+	if m == commonv1.Method_METHOD_OVO {
+		transactionID = "" // a reference has one payment, see ovo.go
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.findTimeout)
 	defer cancel()
 	var found []*providerv1.Transaction
@@ -216,6 +222,7 @@ func (c *Client) order(ctx context.Context, m commonv1.Method, id, referenceID s
 			Number  string `json:"virtual_account_number"`
 			Expires string `json:"expired_date"`
 		} `json:"virtual_account_info"`
+		OVO   ovoPayment `json:"ovo_payment"`
 		Error struct{ Code string }
 	}
 	if err := json.Unmarshal(answer, &p); err != nil {
@@ -227,6 +234,9 @@ func (c *Client) order(ctx context.Context, m commonv1.Method, id, referenceID s
 	if code != http.StatusOK {
 		return nil, fmt.Errorf("doku refused a search: HTTP %d, code %q", code, p.Error.Code)
 	}
+	if m == commonv1.Method_METHOD_OVO {
+		p.Transaction.ID = referenceID // DOKU has none of its own
+	}
 	if p.Transaction.ID == "" || p.Order.ReferenceID != referenceID {
 		return nil, errors.New("doku search: the answer has another payment")
 	}
@@ -234,14 +244,11 @@ func (c *Client) order(ctx context.Context, m commonv1.Method, id, referenceID s
 		return nil, fmt.Errorf("doku search: the amount is %v", p.Order.Amount)
 	}
 	t := &providerv1.Transaction{ProviderTransactionId: p.Transaction.ID, AmountIdr: int64(p.Order.Amount), Instruction: account(p.VA.Number)}
-	if p.VA.Expires != "" {
-		at, err := time.ParseInLocation("20060102150405", p.VA.Expires, jakarta)
-		if err != nil {
-			slog.WarnContext(ctx, "doku sent a time that we cannot read", "err", err)
-		} else {
-			t.ExpiresAt = timestamppb.New(at)
-		}
+	if m == commonv1.Method_METHOD_OVO {
+		p.OVO.fill(ctx, t)
+		return t, nil
 	}
+	t.ExpiresAt = date(ctx, p.VA.Expires)
 	switch p.Transaction.Status {
 	case "PENDING":
 		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING
@@ -318,6 +325,19 @@ func (c *Client) Refund(context.Context, *providerv1.CreateRefundRequest) *provi
 	return &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}
 }
 
+// date reads a time without a zone. It returns nil if there is none.
+func date(ctx context.Context, s string) *timestamppb.Timestamp {
+	if s == "" {
+		return nil
+	}
+	at, err := time.ParseInLocation("20060102150405", s, jakarta)
+	if err != nil {
+		slog.WarnContext(ctx, "doku sent a time that we cannot read", "err", err)
+		return nil
+	}
+	return timestamppb.New(at)
+}
+
 // account returns nil without a number. SNAP writes it with spaces in front.
 func account(number string) *commonv1.Instruction {
 	if number = strings.TrimSpace(number); number == "" {
@@ -334,6 +354,20 @@ func link(ctx context.Context, address string) *commonv1.Instruction {
 		return nil
 	}
 	return &commonv1.Instruction{Kind: &commonv1.Instruction_RedirectUrl{RedirectUrl: address}}
+}
+
+// refused tells whether the HTTP status of a create means that the customer
+// cannot pay.
+func refused(code int) bool {
+	return code == http.StatusBadRequest || code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusTooManyRequests
+}
+
+// lost is for a create without an answer.
+func lost(ctx context.Context, sent bool, err error) *providerv1.CreateTransactionResponse {
+	if sent {
+		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, "", err)
+	}
+	return failed(ctx, providerv1.Outcome_OUTCOME_NOT_SENT, "", err)
 }
 
 func failed(ctx context.Context, o providerv1.Outcome, code string, err error) *providerv1.CreateTransactionResponse {
