@@ -127,8 +127,9 @@ func TestRefunds(t *testing.T) {
 	if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.Aborted {
 		t.Errorf("provider down: got %v", err)
 	}
-	for _, p := range []commonv1.Provider{xenditID, midtransID} {
-		for _, m := range []commonv1.Method{commonv1.Method_METHOD_VA, commonv1.Method_METHOD_OVO} {
+	s.adapters[dokuID] = fake{name: "doku", method: qris}
+	for p, without := range map[commonv1.Provider][]commonv1.Method{xenditID: {va, commonv1.Method_METHOD_OVO}, midtransID: {va, commonv1.Method_METHOD_OVO}, dokuID: {va, commonv1.Method_METHOD_OVO, qris}} {
+		for _, m := range without {
 			find.Provider, find.Method = p, m
 			if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.FailedPrecondition {
 				t.Errorf("%s %s: got %v", p, m, err)
