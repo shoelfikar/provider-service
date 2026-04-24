@@ -326,8 +326,8 @@ func (c *Client) settled(ctx context.Context, referenceID string, t *providerv1.
 	if p.ID != t.ProviderTransactionId {
 		return errors.New("doku search: SNAP has another payment")
 	}
-	if t.AmountIdr, err = strconv.ParseInt(strings.TrimSuffix(p.Amount.Value, ".00"), 10, 64); err != nil {
-		return fmt.Errorf("doku search: amount: %w", err)
+	if t.AmountIdr, err = rupiah(p.Amount); err != nil {
+		return err
 	}
 	t.PaidAt = c.snap.Time(ctx, p.Paid)
 	return nil

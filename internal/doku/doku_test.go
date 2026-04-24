@@ -442,6 +442,8 @@ func TestFindWallet(t *testing.T) {
 		"another code":    answer(200, with(t, settled, "2005500", "5005500")),
 		"another payment": answer(200, with(t, settled, "key1", "key2")),
 		"no amount":       answer(200, with(t, settled, "10000.00", "")),
+		"zero":            answer(200, with(t, settled, "10000.00", "0.00")),
+		"negative":        answer(200, with(t, settled, "10000.00", "-10000.00")),
 	} {
 		c, _ := server(t, func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == settle {
