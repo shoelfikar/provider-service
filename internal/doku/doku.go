@@ -1,5 +1,5 @@
-// Package doku makes and finds payments at DOKU, by a virtual account at BCA,
-// OVO, DANA or ShopeePay.
+// Package doku makes and finds payments at DOKU, by QRIS, a virtual account at
+// BCA, OVO, DANA or ShopeePay.
 package doku
 
 import (
@@ -37,19 +37,21 @@ var jakarta = time.FixedZone("WIB", 7*60*60)
 
 type Client struct {
 	address, clientID, secret  string
+	merchantID, terminalID     string // only for QRIS
 	snap                       *snap.Client
 	createTimeout, findTimeout time.Duration
 	ovoTimeout                 time.Duration
 }
 
-// New takes our private key as PKCS #8 in base64.
-func New(address, clientID, secret, key string) (*Client, error) {
+// New takes our private key as PKCS #8 in base64. The two IDs of QRIS may be
+// empty, and then it takes no QRIS.
+func New(address, clientID, secret, key, merchantID, terminalID string) (*Client, error) {
 	rsaKey, err := snap.ParseKey("doku", key)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		address: address, clientID: clientID, secret: secret, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second,
+		address: address, clientID: clientID, secret: secret, merchantID: merchantID, terminalID: terminalID, createTimeout: 20 * time.Second, findTimeout: 5 * time.Second,
 		// DOKU answers after 70 seconds if the customer does nothing.
 		ovoTimeout: 90 * time.Second,
 		snap: &snap.Client{
@@ -60,12 +62,16 @@ func New(address, clientID, secret, key string) (*Client, error) {
 }
 
 func (c *Client) Supports(m commonv1.Method) bool {
-	return m != commonv1.Method_METHOD_QRIS && m != commonv1.Method_METHOD_UNSPECIFIED
+	if m == commonv1.Method_METHOD_QRIS {
+		return c.merchantID != "" && c.terminalID != ""
+	}
+	return m != commonv1.Method_METHOD_UNSPECIFIED
 }
 
-// Create sends one create and never repeats it. The provider key is the ID of
-// the payment, because only a search tells the one that DOKU has for a virtual
-// account. DOKU makes one payment for a key, also for two creates at once.
+// Create sends one create and never repeats it. Except for QRIS, the provider
+// key is the ID of the payment, because only a search tells the one that DOKU
+// has for a virtual account. DOKU makes one such payment for a key, also for two
+// creates at once.
 func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequest) *providerv1.CreateTransactionResponse {
 	if r.GetMethod() == commonv1.Method_METHOD_OVO {
 		return c.createOVO(ctx, r)
@@ -80,7 +86,10 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 	expires := r.GetExpiresAt().AsTime().Truncate(time.Second)
 	var path string
 	var in map[string]any
-	if r.GetMethod() == commonv1.Method_METHOD_VA {
+	switch r.GetMethod() {
+	case commonv1.Method_METHOD_QRIS:
+		path, in = "/snap-adapter/b2b/v1.0/qr/qr-mpm-generate", c.qris(r, expires)
+	case commonv1.Method_METHOD_VA:
 		// https://docs.doku.com/developers/accept-payments/direct-api/snap/integration-guide/virtual-account/bca-virtual-account.md
 		path = "/virtual-accounts/bi-snap-va/v1.1/transfer-va/create-va"
 		in = map[string]any{
@@ -96,7 +105,7 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 			"expiredDate":           snap.Format(expires),
 			"additionalInfo":        map[string]any{"channel": "VIRTUAL_ACCOUNT_BCA", "virtualAccountConfig": map[string]any{"reusableStatus": false}},
 		}
-	} else {
+	default:
 		channel := "EMONEY_DANA_SNAP"
 		if r.GetMethod() == commonv1.Method_METHOD_SHOPEEPAY {
 			channel = "EMONEY_SHOPEE_PAY_SNAP"
@@ -130,21 +139,33 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 			ReferenceID string `json:"trxId"`
 			Number      string `json:"virtualAccountNo"`
 		} `json:"virtualAccountData"`
+		// Only read for QRIS.
+		ID          string `json:"referenceNo"`
+		ReferenceID string `json:"partnerReferenceNo"`
+		QR          string `json:"qrContent"`
 	}
 	parseErr := json.Unmarshal(answer, &p)
 	reason = cmp.Or(p.Code, fmt.Sprintf("HTTP %d", code))
 	switch {
 	case code == http.StatusOK:
 	// DOKU can keep such a payment, but nobody got a number or a link to pay it.
-	case refused(code):
+	// With 4044708, DOKU does not know our merchant of QRIS, so there is no
+	// payment.
+	case refused(code), r.GetMethod() == commonv1.Method_METHOD_QRIS && code == http.StatusNotFound && p.Code == "4044708":
 		return failed(ctx, providerv1.Outcome_OUTCOME_REJECTED, reason, nil)
 	default:
 		// Such as 409 for a key that was used, and 404 with code 4042718 for a
 		// reference that already has a virtual account.
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, reason, parseErr)
 	}
+	id := r.GetProviderKey()
 	var instruction *commonv1.Instruction
 	switch {
+	case r.GetMethod() == commonv1.Method_METHOD_QRIS:
+		// A search needs the ID of DOKU, so that is the ID of the payment.
+		if id = p.ID; id != "" && p.QR != "" && p.ReferenceID == r.GetReferenceId() {
+			instruction = &commonv1.Instruction{Kind: &commonv1.Instruction_QrString{QrString: p.QR}}
+		}
 	case r.GetMethod() != commonv1.Method_METHOD_VA:
 		instruction = link(ctx, p.URL)
 	case p.VA.ReferenceID == r.GetReferenceId():
@@ -155,7 +176,7 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 		return failed(ctx, providerv1.Outcome_OUTCOME_AMBIGUOUS, reason, cmp.Or(parseErr, errors.New("the answer is incomplete")))
 	}
 	return &providerv1.CreateTransactionResponse{Outcome: providerv1.Outcome_OUTCOME_CONFIRMED, Transaction: &providerv1.Transaction{
-		ProviderTransactionId: r.GetProviderKey(), Status: providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING,
+		ProviderTransactionId: id, Status: providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING,
 		AmountIdr: r.GetAmountIdr(), ExpiresAt: timestamppb.New(expires), Instruction: instruction,
 	}}
 }
@@ -170,6 +191,13 @@ func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID, trans
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.findTimeout)
 	defer cancel()
+	if m == commonv1.Method_METHOD_QRIS {
+		t, err := c.findQRIS(ctx, referenceID, transactionID)
+		if err != nil {
+			return nil, err
+		}
+		return []*providerv1.Transaction{t}, nil
+	}
 	var found []*providerv1.Transaction
 	for _, id := range []string{referenceID, transactionID} {
 		if id == "" || len(found) > 0 && found[0].GetProviderTransactionId() == id {
@@ -286,34 +314,54 @@ func (c *Client) order(ctx context.Context, m commonv1.Method, id, referenceID s
 // In the answer to order, a refund replaces both (E66).
 // https://docs.doku.com/developers/get-started-with-doku-api/check-status-api/snap.md
 func (c *Client) settled(ctx context.Context, referenceID string, t *providerv1.Transaction) error {
-	token, _, err := c.snap.Token(ctx)
-	if err != nil {
-		return err
-	}
-	code, answer, _, err := c.snap.Post(ctx, "/orders/v1.0/debit/status", token, rand.Text(), map[string]any{"originalPartnerReferenceNo": referenceID, "serviceCode": "55"})
-	if err != nil {
-		return err
-	}
 	var p struct {
-		Code   string     `json:"responseCode"`
 		ID     string     `json:"originalExternalId"`
 		Amount snap.Money `json:"transAmount"`
 		Paid   string     `json:"paidTime"`
 	}
-	if err := json.Unmarshal(answer, &p); err != nil {
+	err := c.ask(ctx, "/orders/v1.0/debit/status", map[string]any{"originalPartnerReferenceNo": referenceID, "serviceCode": "55"}, &p)
+	if err != nil {
+		return err
+	}
+	if p.ID != t.ProviderTransactionId {
+		return errors.New("doku search: SNAP has another payment")
+	}
+	if t.AmountIdr, err = rupiah(p.Amount); err != nil {
+		return err
+	}
+	t.PaidAt = c.snap.Time(ctx, p.Paid)
+	return nil
+}
+
+// ask searches through SNAP. It fills out only if it returns no error.
+func (c *Client) ask(ctx context.Context, path string, in map[string]any, out any) error {
+	token, _, err := c.snap.Token(ctx)
+	if err != nil {
+		return err
+	}
+	code, answer, _, err := c.snap.Post(ctx, path, token, rand.Text(), in)
+	if err != nil {
+		return err
+	}
+	var p struct {
+		Code string `json:"responseCode"`
+	}
+	if err := cmp.Or(json.Unmarshal(answer, &p), json.Unmarshal(answer, out)); err != nil {
 		return fmt.Errorf("doku search: HTTP %d: %w", code, err)
 	}
 	if code != http.StatusOK || !strings.HasPrefix(p.Code, "200") {
 		return fmt.Errorf("doku refused a search: HTTP %d, code %q", code, p.Code)
 	}
-	if p.ID != t.ProviderTransactionId {
-		return errors.New("doku search: SNAP has another payment")
-	}
-	if t.AmountIdr, err = strconv.ParseInt(strings.TrimSuffix(p.Amount.Value, ".00"), 10, 64); err != nil {
-		return fmt.Errorf("doku search: amount: %w", err)
-	}
-	t.PaidAt = c.snap.Time(ctx, p.Paid)
 	return nil
+}
+
+// rupiah reads an amount of SNAP, such as 10000.00.
+func rupiah(m snap.Money) (int64, error) {
+	amount, err := strconv.ParseInt(strings.TrimSuffix(m.Value, ".00"), 10, 64)
+	if err != nil || amount <= 0 {
+		return 0, fmt.Errorf("doku search: the amount is %q", m.Value)
+	}
+	return amount, nil
 }
 
 // FindRefunds comes with F5-T5f. Until then no refund is allowed at DOKU.
