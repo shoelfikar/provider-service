@@ -1,5 +1,5 @@
-// Package doku makes and finds payments at DOKU, by QRIS, a virtual account at
-// BCA, OVO, DANA or ShopeePay.
+// Package doku makes, finds and refunds payments at DOKU, by QRIS, a virtual
+// account at BCA, OVO, DANA or ShopeePay.
 package doku
 
 import (
@@ -106,10 +106,6 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 			"additionalInfo":        map[string]any{"channel": "VIRTUAL_ACCOUNT_BCA", "virtualAccountConfig": map[string]any{"reusableStatus": false}},
 		}
 	default:
-		channel := "EMONEY_DANA_SNAP"
-		if r.GetMethod() == commonv1.Method_METHOD_SHOPEEPAY {
-			channel = "EMONEY_SHOPEE_PAY_SNAP"
-		}
 		// ShopeePay takes one day at most, and the docs name no limit for DANA. The
 		// minute is for a clock that differs.
 		if latest := time.Now().Add(24*time.Hour - time.Minute).Truncate(time.Second); expires.After(latest) {
@@ -124,7 +120,7 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 			"validUpTo":          snap.Format(expires),
 			"urlParam":           []any{map[string]any{"url": r.GetReturnUrl(), "type": "PAY_RETURN", "isDeepLink": "N"}},
 			"amount":             snap.IDR(r.GetAmountIdr()),
-			"additionalInfo":     map[string]any{"channel": channel, "orderTitle": "Payment"},
+			"additionalInfo":     map[string]any{"channel": channel(r.GetMethod()), "orderTitle": "Payment"},
 		}
 	}
 	code, answer, sent, err := c.snap.Post(ctx, path, token, r.GetProviderKey(), in)
@@ -312,19 +308,10 @@ func (c *Client) order(ctx context.Context, m commonv1.Method, id, referenceID s
 
 // settled takes the amount and the time of a paid payment by a wallet from SNAP.
 // In the answer to order, a refund replaces both (E66).
-// https://docs.doku.com/developers/get-started-with-doku-api/check-status-api/snap.md
 func (c *Client) settled(ctx context.Context, referenceID string, t *providerv1.Transaction) error {
-	var p struct {
-		ID     string     `json:"originalExternalId"`
-		Amount snap.Money `json:"transAmount"`
-		Paid   string     `json:"paidTime"`
-	}
-	err := c.ask(ctx, "/orders/v1.0/debit/status", map[string]any{"originalPartnerReferenceNo": referenceID, "serviceCode": "55"}, &p)
+	p, err := c.debit(ctx, t.ProviderTransactionId, referenceID)
 	if err != nil {
 		return err
-	}
-	if p.ID != t.ProviderTransactionId {
-		return errors.New("doku search: SNAP has another payment")
 	}
 	if t.AmountIdr, err = rupiah(p.Amount); err != nil {
 		return err
@@ -364,13 +351,12 @@ func rupiah(m snap.Money) (int64, error) {
 	return amount, nil
 }
 
-// FindRefunds comes with F5-T5f. Until then no refund is allowed at DOKU.
-func (c *Client) FindRefunds(context.Context, string, string) (string, []*providerv1.Refund, error) {
-	return "", nil, errors.New("no refunds at doku yet")
-}
-
-func (c *Client) Refund(context.Context, *providerv1.CreateRefundRequest) *providerv1.CreateRefundResponse {
-	return &providerv1.CreateRefundResponse{Outcome: providerv1.Outcome_OUTCOME_NOT_SENT, ProviderCode: "UNSUPPORTED"}
+// channel is the name of a wallet at DOKU.
+func channel(m commonv1.Method) string {
+	if m == commonv1.Method_METHOD_SHOPEEPAY {
+		return "EMONEY_SHOPEE_PAY_SNAP"
+	}
+	return "EMONEY_DANA_SNAP"
 }
 
 // date reads a time without a zone. It returns nil if there is none.
