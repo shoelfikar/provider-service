@@ -304,6 +304,11 @@ func TestFind(t *testing.T) {
 	if got, err := c.Find(t.Context(), qris, "ref1", ""); err != nil || len(got) != 1 || got[0].Status != waiting || got[0].Instruction != nil {
 		t.Errorf("E35 QRIS without its code: got %v, %v", got, err)
 	}
+	// The docs write this status in capitals. https://docs.midtrans.com/reference/get-transaction-status
+	c, _ = server(t, answer(200, strings.NewReplacer(`"201"`, `"200"`, `"pending"`, `"PENDING"`).Replace(createdShopeePay)))
+	if got, err := c.Find(t.Context(), shopeepay, "ref1", ""); err != nil || len(got) != 1 || got[0].Status != waiting || got[0].GetInstruction().GetRedirectUrl() == "" {
+		t.Errorf("unpaid ShopeePay with its link: got %v, %v", got, err)
+	}
 	for _, code := range []int{200, 404} {
 		c, _ := server(t, answer(code, nothing))
 		if got, err := c.Find(t.Context(), va, "ref1", ""); err != nil || len(got) != 0 {
