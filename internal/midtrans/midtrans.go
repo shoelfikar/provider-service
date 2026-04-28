@@ -146,7 +146,7 @@ func (c *Client) Create(ctx context.Context, r *providerv1.CreateTransactionRequ
 // Find returns an empty list only if Midtrans says that it has nothing. A
 // reference can have several payments, but a search by it only gives the last
 // one, so the payment of a webhook also needs a search by its own ID (E37). A
-// payment by QRIS comes without its code (E35), and one by a wallet without its
+// payment by QRIS comes without its code (E35), and one by DANA without its
 // link.
 func (c *Client) Find(ctx context.Context, m commonv1.Method, referenceID, transactionID string) ([]*providerv1.Transaction, error) {
 	if m == commonv1.Method_METHOD_DANA {
@@ -217,7 +217,7 @@ func (p *payment) transaction(ctx context.Context, referenceID string) (*provide
 		return nil, fmt.Errorf("amount: %w", err)
 	}
 	t := &providerv1.Transaction{ProviderTransactionId: p.ID, AmountIdr: amount, ExpiresAt: parseTime(ctx, p.Expires)}
-	switch p.Status {
+	switch strings.ToLower(p.Status) { // the docs have both pending and PENDING
 	case "pending":
 		t.Status = providerv1.TransactionStatus_TRANSACTION_STATUS_PENDING
 	// A refund does not change that the customer has paid.
