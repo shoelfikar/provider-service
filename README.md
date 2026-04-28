@@ -1,26 +1,116 @@
 # provider-service
 
-Adapter untuk Xendit, Midtrans, dan DOKU, circuit breaker, urutan provider, dan kredensial.
+Talks to Xendit, Midtrans, and DOKU for the Payment Orchestration Gateway. The service chooses the provider of a new attempt, creates and finds transactions, and sends refunds. To run the whole system, start at [payment-platform](https://github.com/shoelfikar/payment-platform).
 
-Repository ini adalah bagian dari Payment Orchestration Gateway dan dipasang sebagai submodule di [payment-platform](https://github.com/shoelfikar/payment-platform), yang memuat cara menjalankan seluruh sistem.
+The service has a gRPC server on port 9090. Only `payment-service` may call it, with mTLS.
 
-> Service ini sedang dibangun. Yang sudah ada adalah QRIS, virtual account BCA, OVO, DANA, dan ShopeePay di Xendit: membuat pembayaran dan mencarinya lewat `reference_id`. Provider dan metode lain belum didukung.
+## Providers and methods
 
-Server gRPC memakai mTLS dan hanya menerima `payment-service`. `TLS_DIR` harus menunjuk ke folder berisi `tls.crt`, `tls.key`, dan `ca.crt`.
+"Verified" means that a sandbox completed the payment or the refund, from the create request to the final status. "Not verified" means that the code follows the documentation of the provider, but no sandbox completed it.
 
-`XENDIT_SECRET_KEY` wajib berisi key mode test, yang berawalan `xnd_development_`. Service menolak berjalan dengan key lain.
+| Method | Xendit | Midtrans | DOKU |
+|---|---|---|---|
+| QRIS | Verified | Not verified | Not verified |
+| BCA virtual account | Verified | Verified | Verified |
+| OVO | Verified | Not verified | Verified |
+| DANA | Verified | Not verified | Verified |
+| ShopeePay | Verified | Not verified | Verified |
+| Refund of QRIS | Verified | Not verified | Not available |
+| Refund of DANA | Verified | Not verified | Verified |
+| Refund of ShopeePay | Verified | Not verified, whole amount only | Verified |
 
-Kedaluwarsa kode QR dan nomor VA mengikuti `expires_at` dari `payment-service`. Xendit mengganti nama penerima di VA dengan nama akunnya di sandbox.
+Virtual accounts and OVO have no refunds.
 
-Masa tautan DANA dan ShopeePay tidak bisa diatur, dan Xendit tidak menyebutnya dalam jawabannya. Service ini menghitung 30 menit dari waktu pembuatan, sesuai hasil uji di sandbox. [Dokumentasi DANA](https://docs.xendit.co/docs/dana) menyebut 24 jam, jadi periksa lagi sebelum memakai kunci produksi. Tautan yang tidak dipakai berstatus `FAILED` tanpa kode di Xendit, dan dilaporkan sebagai `EXPIRED`. Di sandbox, tautan DANA masih bisa dibayar sesudahnya, lalu statusnya menjadi `SUCCEEDED`.
+## Configuration
 
-OVO meminta persetujuan lewat ponsel pelanggan, jadi jawabannya tidak memuat instruksi. `customer_phone` harus berawalan `+62`. Masa bayarnya 15 menit menurut [dokumentasi OVO](https://docs.xendit.co/docs/ovo) dan tidak bisa diatur. Angka itu belum terukur, karena sandbox langsung melunasi semua pembayaran OVO.
+| Variable | Content |
+|---|---|
+| `XENDIT_SECRET_KEY` | Required. It must start with `xnd_development_`, or the service does not start |
+| `MIDTRANS_SECRET_KEY` | Optional. It must start with `SB-Mid-server-` |
+| `MIDTRANS_BI_SNAP_CLIENT_ID`, `MIDTRANS_BI_SNAP_CLIENT_SECRET`, `MIDTRANS_BI_SNAP_PARTNER_ID`, `MIDTRANS_PRIVATE_KEY` | Optional, for DANA at Midtrans, which is not verified. Set all four or none |
+| `DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, `DOKU_PRIVATE_KEY` | Optional. Set all three or none |
+| `DOKU_QRIS_MERCHANT_ID`, `DOKU_QRIS_TERMINAL_ID` | Optional, for QRIS at DOKU, which is not verified. Set both or none |
+| `PROVIDERS_QRIS`, `PROVIDERS_VA`, `PROVIDERS_OVO`, `PROVIDERS_DANA`, `PROVIDERS_SHOPEEPAY` | The order of the providers for each method, such as `doku,xendit`. The default is `xendit` |
+| `DATABASE_URL` | The address of the database `payment_provider`, with the user of the same name |
+| `TLS_DIR` | The folder with `tls.crt`, `tls.key`, and `ca.crt` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The receiver of the traces, such as `http://jaeger:4317`. If it is empty, no trace is sent |
 
-Permintaan create ke provider dikirim tepat satu kali. Hasil yang tidak jelas, misalnya timeout atau 5xx, dijawab `OUTCOME_AMBIGUOUS` supaya pemanggil mencari transaksinya dulu.
+Write a private key as PKCS #8 in one line of base64, without the first and the last line of the PEM file.
 
-`DATABASE_URL` harus menunjuk ke database `payment_provider` dengan user bernama sama. Saat mulai, service menjalankan berkas baru di `migrations/`. Database dan user-nya dibuat oleh `make databases` di payment-platform.
+The service skips a provider that has no credentials or does not support the method. It writes each skipped provider to the log when it starts.
 
-`OTEL_EXPORTER_OTLP_ENDPOINT` adalah alamat penerima trace, misalnya `http://jaeger:4317`. Jika kosong, trace tidak dikirim, tetapi log tetap memuat `trace_id`.
+The order applies only to new attempts. Older attempts stay at their provider, so do not remove the credentials of a provider that still has open payments.
+
+The credentials of DOKU and of BI-SNAP do not show whether they are live. The sandbox addresses are therefore fixed in the code.
+
+The service applies new files in `migrations/` when it starts. `make databases` in payment-platform creates the database and the user.
+
+## What the caller must know
+
+**The service sends each create request and each refund once.** It never repeats them by itself. The answer has one of these outcomes:
+
+| Outcome | Meaning |
+|---|---|
+| `OUTCOME_CONFIRMED` | The provider has the transaction |
+| `OUTCOME_REJECTED` | The provider refused it |
+| `OUTCOME_NOT_SENT` | The request did not reach the provider |
+| `OUTCOME_AMBIGUOUS` | The provider may have it. Search for it before you create another one |
+
+A timeout, a broken connection, and a 5xx status are `OUTCOME_AMBIGUOUS`. So is a refusal that says that the reference or the key was already used.
+
+**Store the `provider_key` before you send a request.** DOKU can give the money back again for a refund with another key.
+
+## Xendit
+
+- A QR code and a virtual account end at the `expires_at` of the request.
+- A link for DANA or ShopeePay ends 30 minutes after it was made. The time is from our sandbox tests, because Xendit ignores the requested time and does not report its own. The [DANA documentation](https://docs.xendit.co/docs/dana) says 24 hours, so check the time again before you use live keys.
+- An OVO request ends after 15 minutes, according to the [OVO documentation](https://docs.xendit.co/docs/ovo). The sandbox pays every OVO request at once, so the tests could not measure the time.
+- `customer_phone` must start with `+62`.
+- Xendit needs its own payment ID for a refund. It may not exist yet in the first moments after a payment.
+- The refusals `REFUND_IN_PROGRESS` and `INELIGIBLE_TRANSACTION` are `OUTCOME_AMBIGUOUS`, because Xendit also sends them for refunds that it made.
+
+## Midtrans
+
+- Most refusals arrive with HTTP 200. The service reads the `status_code` in the body instead.
+- The codes 202 and 406 are `OUTCOME_AMBIGUOUS`, because the transaction may exist.
+- A search for a QRIS payment does not return its QR code.
+- DANA uses [BI-SNAP](https://docs.midtrans.com/reference/direct-debit-api-gopay), which has its own address and credentials. Without them, DANA never goes to Midtrans.
+
+The sandbox completed only payments by virtual account. Its simulator refuses to pay QRIS. OVO, DANA, and ShopeePay are not active in our sandbox account. No refund succeeded there.
+
+## DOKU
+
+- Virtual accounts, DANA, and ShopeePay use the [SNAP API](https://docs.doku.com/developers/accept-payments/direct-api/snap/integration-guide/e-wallet/dana.md). Their transaction ID is the `X-EXTERNAL-ID` of our request, which is the `provider_key`.
+- The code 409, and the code `4042718`, are `OUTCOME_AMBIGUOUS`, because the `reference_id` already has a payment.
+- The sandbox refuses a DANA or ShopeePay payment of exactly Rp20,000,000, and an OVO payment of more than Rp10,000,000.
+- A refund of more than the remaining money is refused with 403.
+
+### Payments that DOKU calls a success
+
+For DANA and ShopeePay, the sandbox can report `SUCCESS` for a payment that nobody paid, after its time is over. The service therefore also reads the `service_code` of the [non-SNAP status API](https://docs.doku.com/developers/get-started-with-doku-api/check-status-api/non-snap.md).
+
+- The codes 56 and 58 count as paid.
+- The code 55 does not count as paid, and goes only to the log. In our tests it appeared for unpaid payments, but also for two payments that were paid through a second link. Check such a payment by hand.
+
+The meaning of these codes comes from 21 sandbox payments, not from the documentation. Ask DOKU about it before you use live credentials.
+
+### OVO
+
+OVO uses the [non-SNAP API](https://docs.doku.com/developers/accept-payments/direct-api/non-snap/e-wallet/ovo-push-payment.md). DOKU answers only after the customer acts, or after about 70 seconds, so the service waits up to 90 seconds.
+
+DOKU also writes `FAILED` when OVO gave no answer. The service therefore reads the `response_code`:
+
+| Code | Result |
+|---|---|
+| 00 | Paid |
+| 13, 14, 17, 56, 58, 61, 63, 64, 65, 67 | Refused. The sandbox tests cover only 14 and 61 |
+| 68, and every other code | Unknown, because the customer may have paid |
+
+### QRIS
+
+QRIS needs the two IDs that DOKU gives after the registration. Without them, QRIS never goes to DOKU. A search needs the transaction ID of DOKU, so the service cannot find a payment whose create answer got lost.
+
+## Develop
 
 ```bash
 make test

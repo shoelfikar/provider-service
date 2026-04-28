@@ -25,7 +25,7 @@ const (
 		"channel_properties":{"expires_at":"2026-12-29T09:10:52.634884Z"},
 		"actions":[{"type":"PRESENT_TO_CUSTOMER","descriptor":"QR_STRING","value":"some-random-qr-string"}]}`
 	listed = `{"id":"pr-1","amount":10000,"reference_id":"ref1","status":"PENDING","actions":[],"failure_code":null,
-		"payment_method":{"type":"QR_CODE","ewallet":null,"status":"ACTIVE","qr_code":{"amount":10000,
+		"updated":"2026-12-28T09:10:52.703Z","payment_method":{"type":"QR_CODE","ewallet":null,"status":"ACTIVE","updated":"2026-12-28T09:10:58.055Z","qr_code":{"amount":10000,
 		"channel_properties":{"qr_string":"some-random-qr-string","expires_at":"2026-12-29T09:10:52.634884Z"}}}}`
 	createdVA = `{"payment_request_id":"pr-1","reference_id":"ref1","status":"REQUIRES_ACTION","request_amount":10000,
 		"channel_code":"BCA_VIRTUAL_ACCOUNT","channel_properties":{"display_name":"Some One","expires_at":"2026-12-29T09:10:52.634884Z"},
@@ -114,7 +114,7 @@ func TestVirtualAccount(t *testing.T) {
 		t.Errorf("create: got %v", got)
 	}
 	// After a lost answer, the customer must get the same number.
-	if got, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], pending) {
+	if got, err := c.Find(t.Context(), request.GetMethod(), "ref1", ""); err != nil || len(got) != 1 || !proto.Equal(got[0], pending) {
 		t.Errorf("search: got %v, %v", got, err)
 	}
 	// Without a number, only a search can tell the customer where to pay.
@@ -179,7 +179,7 @@ func TestWallets(t *testing.T) {
 				t.Errorf("create: got %v, want %v", got, want)
 			}
 			// After a lost answer, the customer must get the same link.
-			if got, err := c.Find(t.Context(), tt.method, "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
+			if got, err := c.Find(t.Context(), tt.method, "ref1", ""); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
 				t.Errorf("search: got %v, %v, want %v", got, err, want)
 			}
 			// Xendit gives the same status to a payment that failed and to a link
@@ -189,7 +189,7 @@ func TestWallets(t *testing.T) {
 				providerv1.TransactionStatus_TRANSACTION_STATUS_EXPIRED: made.Add(-time.Minute - tt.lifetime),
 			} {
 				listed = list("FAILED", created)
-				if got, err := c.Find(t.Context(), tt.method, "ref1"); err != nil || len(got) != 1 || got[0].Status != status {
+				if got, err := c.Find(t.Context(), tt.method, "ref1", ""); err != nil || len(got) != 1 || got[0].Status != status {
 					t.Errorf("got %v, %v, want %s", got, err, status)
 				}
 			}
@@ -234,7 +234,7 @@ func TestOVO(t *testing.T) {
 	if got := c.Create(t.Context(), request); got.Outcome != providerv1.Outcome_OUTCOME_CONFIRMED || !proto.Equal(got.Transaction, want) {
 		t.Errorf("create: got %v, want %v", got, want)
 	}
-	if got, err := c.Find(t.Context(), request.Method, "ref1"); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
+	if got, err := c.Find(t.Context(), request.Method, "ref1", ""); err != nil || len(got) != 1 || !proto.Equal(got[0], want) {
 		t.Errorf("search: got %v, %v, want %v", got, err, want)
 	}
 	// Both unlock the payment, so neither may come from an answer that is unclear.
@@ -249,7 +249,7 @@ func TestOVO(t *testing.T) {
 		{"NEW", "null", time.Minute, providerv1.TransactionStatus_TRANSACTION_STATUS_UNSPECIFIED},
 	} {
 		listed = list(tt.status, tt.failure, made.Add(-tt.age))
-		if got, err := c.Find(t.Context(), request.Method, "ref1"); err != nil || len(got) != 1 || got[0].Status != tt.want {
+		if got, err := c.Find(t.Context(), request.Method, "ref1", ""); err != nil || len(got) != 1 || got[0].Status != tt.want {
 			t.Errorf("%s with %s: got %v, %v", tt.status, tt.failure, got, err)
 		}
 	}
@@ -312,7 +312,7 @@ func TestCreateFailures(t *testing.T) {
 			c.createTimeout = 200 * time.Millisecond
 			// net/http repeats some requests, but only on a connection that it has
 			// used before.
-			if _, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err != nil {
+			if _, err := c.Find(t.Context(), request.GetMethod(), "ref1", ""); err != nil {
 				t.Fatal(err)
 			}
 			got := c.Create(t.Context(), request)
@@ -375,18 +375,26 @@ func TestFind(t *testing.T) {
 				}
 				answer(200, tt.body)(w, r)
 			})
-			got, err := c.Find(t.Context(), request.GetMethod(), "ref1")
+			got, err := c.Find(t.Context(), request.GetMethod(), "ref1", "")
 			if err != nil || len(got) != len(tt.want) {
 				t.Fatalf("got %v, %v", got, err)
 			}
 			for i, status := range tt.want {
 				want := proto.CloneOf(pending)
 				want.Status = status
+				if status == paid {
+					want.PaidAt = timestamppb.New(time.Date(2026, 12, 28, 9, 10, 58, 55e6, time.UTC))
+				}
 				if !proto.Equal(got[i], want) {
 					t.Errorf("got %v, want %v", got[i], want)
 				}
 			}
 		})
+	}
+
+	c, _ := server(t, answer(200, list(strings.Replace(with("SUCCEEDED", "null"), `"updated":"2026-12-28T09:10:58.055Z",`, "", 1))))
+	if got, err := c.Find(t.Context(), request.GetMethod(), "ref1", ""); err != nil || len(got) != 1 || got[0].GetPaidAt() != nil {
+		t.Errorf("without the time of the payment: got %v, %v", got, err)
 	}
 
 	// None of these may look like an empty list, because that ends an attempt.
@@ -406,7 +414,7 @@ func TestFind(t *testing.T) {
 		t.Run("E33 "+name, func(t *testing.T) {
 			c, _ := server(t, handle)
 			c.findTimeout = 200 * time.Millisecond
-			if got, err := c.Find(t.Context(), request.GetMethod(), "ref1"); err == nil {
+			if got, err := c.Find(t.Context(), request.GetMethod(), "ref1", ""); err == nil {
 				t.Errorf("got %v without an error", got)
 			}
 		})

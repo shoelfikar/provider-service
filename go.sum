@@ -37,8 +37,8 @@ github.com/pressly/goose/v3 v3.30.2 h1:BybLz+oUOSFZcyEa5J8Mn8CCafx9/9pG7ga9bAHCg
 github.com/pressly/goose/v3 v3.30.2/go.mod h1:zyvw7RV7IZ56Q7Rh0uk59I45vy/RYbsUnbXZd87kMmk=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94icq4NjY3clb7Lk8O1qJ8BdBEF8z0ibU0rE=
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
-github.com/shoelfikar/payment-shared v0.3.0 h1:SMVrbFPPFnIRfNYQUq7Es1teoXuiv8hyHv3Ffu3rfd0=
-github.com/shoelfikar/payment-shared v0.3.0/go.mod h1:Xs938f8CXBzi2tI3wYeuGgb9z3RpJZPi5YOcyKVyr5Q=
+github.com/shoelfikar/payment-shared v0.3.1-0.20260424044300-982544bfa80c h1:hxs/N+LzipAXu3hLIFAqWTDE3fsPTddqRzO43i5PYg0=
+github.com/shoelfikar/payment-shared v0.3.1-0.20260424044300-982544bfa80c/go.mod h1:Xs938f8CXBzi2tI3wYeuGgb9z3RpJZPi5YOcyKVyr5Q=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
 github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UVUgZn+9EI=
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
