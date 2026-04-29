@@ -2,7 +2,7 @@
 
 Talks to Xendit, Midtrans, and DOKU for the Payment Orchestration Gateway. The service chooses the provider of a new attempt, creates and finds transactions, and sends refunds. To run the whole system, start at [payment-platform](https://github.com/shoelfikar/payment-platform).
 
-The service has a gRPC server on port 9090. Only `payment-service` may call it, with mTLS.
+The service has a gRPC server on port 9090. It accepts calls with mTLS. `gateway-service` may only read and change the settings, and `payment-service` may call everything else.
 
 ## Providers and methods
 
@@ -31,7 +31,7 @@ Virtual accounts and OVO have no refunds.
 | `MIDTRANS_BI_SNAP_CLIENT_ID`, `MIDTRANS_BI_SNAP_CLIENT_SECRET`, `MIDTRANS_BI_SNAP_PARTNER_ID`, `MIDTRANS_PRIVATE_KEY` | Optional, for DANA at Midtrans, which is not verified. Set all four or none |
 | `DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, `DOKU_PRIVATE_KEY` | Optional. Set all three or none |
 | `DOKU_QRIS_MERCHANT_ID`, `DOKU_QRIS_TERMINAL_ID` | Optional, for QRIS at DOKU, which is not verified. Set both or none |
-| `PROVIDERS_QRIS`, `PROVIDERS_VA`, `PROVIDERS_OVO`, `PROVIDERS_DANA`, `PROVIDERS_SHOPEEPAY` | The order of the providers for each method, such as `doku,xendit`. The default is `xendit` |
+| `PROVIDERS_QRIS`, `PROVIDERS_VA`, `PROVIDERS_OVO`, `PROVIDERS_DANA`, `PROVIDERS_SHOPEEPAY` | The order of the providers for each method, such as `doku,xendit`, for the first start. The default is `xendit` |
 | `DATABASE_URL` | The address of the database `payment_provider`, with the user of the same name |
 | `TLS_DIR` | The folder with `tls.crt`, `tls.key`, and `ca.crt` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The receiver of the traces, such as `http://jaeger:4317`. If it is empty, no trace is sent |
@@ -52,11 +52,16 @@ The command replaces the credentials of every provider that has some in the envi
 
 If `CREDENTIALS_KEY` is lost or must change, set a new key and the credentials of every provider, and run the same command. Without the right key, the service does not start.
 
-### Order and skipped providers
+### Settings of the providers
 
-The service skips a provider that has no credentials or does not support the method. It writes each skipped provider to the log when it starts.
+The table `method_routes` has the order of the providers for each method, and one switch for payments and one for refunds per provider. The first start fills it from the `PROVIDERS_` variables, and switches on the providers that they name. After that, only `UpdateRoutes` changes it, and the variables do nothing.
 
-The order applies only to new attempts. Older attempts stay at their provider, so do not remove the credentials of a provider that still has open payments.
+- A new attempt goes to the first provider in the order that has payments switched on.
+- A provider without credentials for the method is skipped, and cannot be switched on. The service writes each skipped provider to the log when it starts.
+- Refunds of virtual accounts, of OVO, and of QRIS at DOKU cannot be switched on.
+- A change counts at once, without a restart. If two admins change the same method, the last change counts.
+
+The settings apply only to new attempts and new refunds. Older attempts stay at their provider, so do not remove the credentials of a provider that still has open payments.
 
 The credentials of DOKU and of BI-SNAP do not show whether they are live. The sandbox addresses are therefore fixed in the code.
 

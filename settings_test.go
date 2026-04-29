@@ -130,7 +130,7 @@ func TestDOKUQRIS(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
-		s := &service{adapters: got, orders: map[commonv1.Method][]commonv1.Provider{qris: {dokuID, xenditID}, va: {dokuID, xenditID}}}
+		s := &service{adapters: got, routes: memory(map[commonv1.Method][]commonv1.Provider{qris: {dokuID, xenditID}, va: {dokuID, xenditID}})}
 		chosen, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: qris})
 		if err != nil || chosen.GetProvider() != tt.first {
 			t.Errorf("%s: got %v, %v", tt.name, chosen, err)

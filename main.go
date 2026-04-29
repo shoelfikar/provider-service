@@ -31,6 +31,8 @@ var callers = rpc.Callers{
 	providerv1.ProviderService_FindTransactions_FullMethodName:  {"payment-service"},
 	providerv1.ProviderService_FindRefunds_FullMethodName:       {"payment-service"},
 	providerv1.ProviderService_CreateRefund_FullMethodName:      {"payment-service"},
+	providerv1.ProviderService_ListRoutes_FullMethodName:        {"gateway-service"},
+	providerv1.ProviderService_UpdateRoutes_FullMethodName:      {"gateway-service"},
 }
 
 //go:embed migrations
@@ -68,11 +70,18 @@ func main() {
 	if len(stored) > 0 {
 		slog.InfoContext(ctx, "stored the credentials of the environment", "providers", stored)
 	}
-	s := &service{adapters: adapters}
-	if s.orders, err = providerOrders(); err != nil {
+	orders, err := providerOrders()
+	if err != nil {
 		log.Fatal(err)
 	}
-	s.warnSkipped(ctx)
+	table := routes{pool}
+	if err := table.seed(ctx, initialRoutes(orders)); err != nil {
+		log.Fatal(err)
+	}
+	s := &service{adapters: adapters, routes: table}
+	if err := s.warnSkipped(ctx); err != nil {
+		log.Fatal(err)
+	}
 	srv, err := newServer(s)
 	if err != nil {
 		log.Fatal(err)

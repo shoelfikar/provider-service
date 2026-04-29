@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
@@ -36,9 +37,10 @@ func TestNewVault(t *testing.T) {
 	}
 }
 
-// TestCredentials needs Docker. It is skipped only if there is none and
+// database needs Docker. The test is skipped only if there is none and
 // DOCKER_HOST does not ask for one.
-func TestCredentials(t *testing.T) {
+func database(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	if os.Getenv("DOCKER_HOST") == "" {
 		testcontainers.SkipIfProviderIsNotHealthy(t)
 	}
@@ -57,6 +59,11 @@ func TestCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(pool.Close)
+	return pool
+}
+
+func TestCredentials(t *testing.T) {
+	pool := database(t)
 
 	var logs bytes.Buffer
 	old := slog.Default()
