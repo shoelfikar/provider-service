@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -79,7 +80,7 @@ func TestDOKU(t *testing.T) {
 		t.Setenv("DOKU_CLIENT_ID", tt.id)
 		t.Setenv("DOKU_SECRET_KEY", tt.secret)
 		t.Setenv("DOKU_PRIVATE_KEY", tt.key)
-		got, err := newAdapters()
+		got, err := newAdapters(os.Getenv)
 		if tt.want != "" {
 			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "topsecret") {
 				t.Errorf("%s: got %v", tt.name, err)
@@ -119,7 +120,7 @@ func TestDOKUQRIS(t *testing.T) {
 		t.Setenv("DOKU_PRIVATE_KEY", key)
 		t.Setenv("DOKU_QRIS_MERCHANT_ID", tt.merchant)
 		t.Setenv("DOKU_QRIS_TERMINAL_ID", tt.terminal)
-		got, err := newAdapters()
+		got, err := newAdapters(os.Getenv)
 		if tt.want != "" {
 			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "topsecret") {
 				t.Errorf("%s: got %v", tt.name, err)
@@ -164,7 +165,7 @@ func TestMidtransDANA(t *testing.T) {
 		t.Setenv("MIDTRANS_BI_SNAP_CLIENT_SECRET", tt.secret)
 		t.Setenv("MIDTRANS_BI_SNAP_PARTNER_ID", tt.partner)
 		t.Setenv("MIDTRANS_PRIVATE_KEY", tt.key)
-		got, err := newAdapters()
+		got, err := newAdapters(os.Getenv)
 		if tt.want != "" {
 			if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "topsecret") {
 				t.Errorf("%s: got %v", tt.name, err)
@@ -192,7 +193,7 @@ func TestNewAdapters(t *testing.T) {
 	} {
 		t.Setenv("XENDIT_SECRET_KEY", tt.xendit)
 		t.Setenv("MIDTRANS_SECRET_KEY", tt.midtrans)
-		got, err := newAdapters()
+		got, err := newAdapters(os.Getenv)
 		if (err == nil) != tt.ok || (got[xenditID] != nil) != tt.ok {
 			t.Errorf("%+v: got %v, %v", tt, got, err)
 		}
