@@ -4,10 +4,15 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -44,10 +49,26 @@ func main() {
 		log.Fatal(err)
 	}
 	defer pool.Close()
-	s := &service{}
-	if s.adapters, err = newAdapters(); err != nil {
+	v, err := newVault(pool, os.Getenv("CREDENTIALS_KEY"))
+	if err != nil {
 		log.Fatal(err)
 	}
+	replace := slices.Equal(os.Args[1:], []string{"credentials", "store"})
+	if len(os.Args) > 1 && !replace {
+		log.Fatal("usage: provider-service [credentials store]")
+	}
+	adapters, stored, err := v.adapters(ctx, os.Getenv, replace)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if replace {
+		fmt.Printf("stored the credentials of: %s\nthey count after a restart of the service\n", strings.Join(stored, ", "))
+		return
+	}
+	if len(stored) > 0 {
+		slog.InfoContext(ctx, "stored the credentials of the environment", "providers", stored)
+	}
+	s := &service{adapters: adapters}
 	if s.orders, err = providerOrders(); err != nil {
 		log.Fatal(err)
 	}

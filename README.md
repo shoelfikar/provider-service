@@ -25,7 +25,8 @@ Virtual accounts and OVO have no refunds.
 
 | Variable | Content |
 |---|---|
-| `XENDIT_SECRET_KEY` | Required. It must start with `xnd_development_`, or the service does not start |
+| `CREDENTIALS_KEY` | Required. It encrypts the credentials in the database. Use 32 random bytes in base64, such as from `openssl rand -base64 32` |
+| `XENDIT_SECRET_KEY` | Required until it is stored. It must start with `xnd_development_`, or the service does not start |
 | `MIDTRANS_SECRET_KEY` | Optional. It must start with `SB-Mid-server-` |
 | `MIDTRANS_BI_SNAP_CLIENT_ID`, `MIDTRANS_BI_SNAP_CLIENT_SECRET`, `MIDTRANS_BI_SNAP_PARTNER_ID`, `MIDTRANS_PRIVATE_KEY` | Optional, for DANA at Midtrans, which is not verified. Set all four or none |
 | `DOKU_CLIENT_ID`, `DOKU_SECRET_KEY`, `DOKU_PRIVATE_KEY` | Optional. Set all three or none |
@@ -36,6 +37,22 @@ Virtual accounts and OVO have no refunds.
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The receiver of the traces, such as `http://jaeger:4317`. If it is empty, no trace is sent |
 
 Write a private key as PKCS #8 in one line of base64, without the first and the last line of the PEM file.
+
+### Stored credentials
+
+The service stores the credentials of a provider in the table `provider_credentials` when it first starts with them. It encrypts them with AES-256-GCM. The stored credentials count from then on, and you can remove the variables of that provider from this service.
+
+If the environment has other credentials than the database, the service writes a warning and uses the stored ones. To replace them, set all variables of the provider and run this command:
+
+```bash
+provider-service credentials store
+```
+
+The command replaces the credentials of every provider that has some in the environment. It stores nothing if one of them is refused. Restart the service afterwards.
+
+If `CREDENTIALS_KEY` is lost or must change, set a new key and the credentials of every provider, and run the same command. Without the right key, the service does not start.
+
+### Order and skipped providers
 
 The service skips a provider that has no credentials or does not support the method. It writes each skipped provider to the log when it starts.
 

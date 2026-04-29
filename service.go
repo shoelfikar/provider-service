@@ -26,7 +26,7 @@ type adapter interface {
 type service struct {
 	providerv1.UnimplementedProviderServiceServer
 	// adapters has only the providers with credentials.
-	adapters map[commonv1.Provider]adapter
+	adapters adapters
 	// orders is only for new attempts. The others stay at their provider, also if
 	// it is no longer in here.
 	orders map[commonv1.Method][]commonv1.Provider
