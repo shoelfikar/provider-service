@@ -92,7 +92,8 @@ func credentials(get func(string) string, what string, names ...string) ([]strin
 }
 
 // providerOrders reads PROVIDERS_QRIS and the same variable of every other
-// method, such as "doku,xendit". A method without one only uses Xendit.
+// method, such as "doku,xendit". A method without one only uses Xendit. The
+// database counts after the first start.
 func providerOrders() (map[commonv1.Method][]commonv1.Provider, error) {
 	orders := map[commonv1.Method][]commonv1.Provider{}
 	for n, name := range commonv1.Method_name {

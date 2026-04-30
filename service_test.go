@@ -41,6 +41,30 @@ func (f fake) Find(context.Context, commonv1.Method, string, string) ([]*provide
 	return []*providerv1.Transaction{{ProviderTransactionId: f.name}}, nil
 }
 
+// stored keeps the routes without a database.
+type stored struct {
+	all []*providerv1.Route
+	err error
+}
+
+func memory(orders map[commonv1.Method][]commonv1.Provider) *stored {
+	return &stored{all: initialRoutes(orders)}
+}
+
+func (s *stored) list(_ context.Context, m commonv1.Method) (found []*providerv1.Route, err error) {
+	for _, r := range s.all {
+		if m == 0 || r.GetMethod() == m {
+			found = append(found, r)
+		}
+	}
+	return found, s.err
+}
+
+func (s *stored) replace(_ context.Context, all []*providerv1.Route) error {
+	s.all = all
+	return s.err
+}
+
 func TestSelectProvider(t *testing.T) {
 	// DOKU has no credentials.
 	s := &service{adapters: map[commonv1.Provider]adapter{
@@ -63,13 +87,13 @@ func TestSelectProvider(t *testing.T) {
 		{list{midtransID}, nil, qris, 0},
 		{nil, nil, va, 0},
 	} {
-		s.orders = map[commonv1.Method][]commonv1.Provider{tt.method: tt.order}
+		s.routes = memory(map[commonv1.Method][]commonv1.Provider{tt.method: tt.order})
 		got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{Method: tt.method, Exclude: tt.exclude})
 		if got.GetProvider() != tt.want || (tt.want == 0) != (status.Code(err) == codes.Unavailable) {
 			t.Errorf("%+v: got %v, %v", tt, got, err)
 		}
 	}
-	if got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{}); status.Code(err) != codes.Unavailable {
+	if got, err := s.SelectProvider(t.Context(), &providerv1.SelectProviderRequest{}); status.Code(err) != codes.InvalidArgument {
 		t.Errorf("no method: got %v, %v", got, err)
 	}
 }
@@ -78,7 +102,7 @@ func TestSelectProvider(t *testing.T) {
 func TestProviderOutOfOrder(t *testing.T) {
 	s := &service{
 		adapters: map[commonv1.Provider]adapter{midtransID: fake{name: "midtrans", method: va}, dokuID: fake{name: "doku", method: va}},
-		orders:   map[commonv1.Method][]commonv1.Provider{va: {dokuID}},
+		routes:   memory(map[commonv1.Method][]commonv1.Provider{va: {dokuID}}),
 	}
 	made, err := s.CreateTransaction(t.Context(), &providerv1.CreateTransactionRequest{Provider: midtransID, Method: va})
 	if err != nil || made.GetProviderCode() != "midtrans" {
@@ -123,6 +147,7 @@ func TestRefunds(t *testing.T) {
 	defer srv.Close()
 	s := &service{adapters: map[commonv1.Provider]adapter{xenditID: xendit.New(srv.URL, "test-key")}}
 	s.adapters[midtransID] = midtrans.New(srv.URL, "test-key", nil)
+	s.routes = memory(nil)
 	find := &providerv1.FindRefundsRequest{Provider: xenditID, Method: qris, ReferenceId: "ref1", ProviderTransactionId: "pr-1"}
 	if _, err := s.FindRefunds(t.Context(), find); status.Code(err) != codes.Aborted {
 		t.Errorf("provider down: got %v", err)

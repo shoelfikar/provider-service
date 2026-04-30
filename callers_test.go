@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -15,8 +16,8 @@ import (
 	"github.com/shoelfikar/payment-shared/kit/rpc"
 )
 
-// Every method lets payment-service in, up to its own answer to an empty
-// request, and refuses the other services.
+// Every method lets its own caller in, up to its answer to an empty request, and
+// refuses the other services.
 func TestCallers(t *testing.T) {
 	services := []string{"gateway-service", "webhook-service", "payment-service", "provider-service", "notification-service"}
 	certs := t.TempDir()
@@ -24,7 +25,7 @@ func TestCallers(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TLS_DIR", filepath.Join(certs, "provider-service"))
-	srv, err := newServer(&service{})
+	srv, err := newServer(&service{routes: memory(nil)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,8 +48,11 @@ func TestCallers(t *testing.T) {
 		for name, info := range srv.GetServiceInfo() {
 			for _, m := range info.Methods {
 				want := codes.PermissionDenied
-				if service == "payment-service" {
-					want = map[string]codes.Code{"SelectProvider": codes.Unavailable, "CreateTransaction": codes.OK, "FindTransactions": codes.InvalidArgument, "FindRefunds": codes.FailedPrecondition, "CreateRefund": codes.OK}[m.Name]
+				if service == "gateway-service" && strings.HasSuffix(m.Name, "Routes") {
+					want = map[string]codes.Code{"ListRoutes": codes.OK, "UpdateRoutes": codes.InvalidArgument}[m.Name]
+				}
+				if service == "payment-service" && !strings.HasSuffix(m.Name, "Routes") {
+					want = map[string]codes.Code{"SelectProvider": codes.InvalidArgument, "CreateTransaction": codes.OK, "FindTransactions": codes.InvalidArgument, "FindRefunds": codes.FailedPrecondition, "CreateRefund": codes.OK}[m.Name]
 				}
 				err := conn.Invoke(t.Context(), "/"+name+"/"+m.Name, &emptypb.Empty{}, &emptypb.Empty{})
 				if status.Code(err) != want {
