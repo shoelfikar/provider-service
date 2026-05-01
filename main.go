@@ -33,6 +33,7 @@ var callers = rpc.Callers{
 	providerv1.ProviderService_CreateRefund_FullMethodName:      {"payment-service"},
 	providerv1.ProviderService_ListRoutes_FullMethodName:        {"gateway-service"},
 	providerv1.ProviderService_UpdateRoutes_FullMethodName:      {"gateway-service"},
+	providerv1.ProviderService_ListAuditLogs_FullMethodName:     {"gateway-service"},
 }
 
 //go:embed migrations

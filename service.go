@@ -31,7 +31,8 @@ type service struct {
 	// provider, also if it is switched off.
 	routes interface {
 		list(context.Context, commonv1.Method) ([]*providerv1.Route, error)
-		replace(context.Context, []*providerv1.Route) error
+		replace(ctx context.Context, adminID string, m commonv1.Method, all []*providerv1.Route) error
+		auditLogs(ctx context.Context, after *string) (page []*providerv1.AuditLog, more bool, err error)
 	}
 }
 

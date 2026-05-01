@@ -136,6 +136,70 @@ func TestCredentials(t *testing.T) {
 		}
 	})
 
+	t.Run("the audit log has the names and no values", func(t *testing.T) {
+		empty(t)
+		if _, err := pool.Exec(t.Context(), `TRUNCATE audit_logs`); err != nil {
+			t.Fatal(err)
+		}
+		lost := newKey()
+		for _, step := range []struct {
+			key     string
+			in      env
+			replace bool
+			want    string // of the newest entry, or empty for no new one
+		}{
+			{key, xendit, false, "XENDIT: XENDIT_SECRET_KEY added"},
+			{key, xendit, false, ""},
+			{key, other, false, ""}, // only a warning
+			{key, xendit, true, ""},
+			{key, other, true, "XENDIT: XENDIT_SECRET_KEY replaced"},
+			{key, env{"DOKU_CLIENT_ID": "doku-client", "DOKU_SECRET_KEY": "doku-secret", "DOKU_PRIVATE_KEY": all["DOKU_PRIVATE_KEY"], "DOKU_QRIS_MERCHANT_ID": "doku-merchant", "DOKU_QRIS_TERMINAL_ID": "doku-terminal"}, true,
+				"DOKU: DOKU_CLIENT_ID added, DOKU_SECRET_KEY added, DOKU_PRIVATE_KEY added, DOKU_QRIS_MERCHANT_ID added, DOKU_QRIS_TERMINAL_ID added"},
+			{key, env{"DOKU_CLIENT_ID": "doku-client", "DOKU_SECRET_KEY": "doku-second", "DOKU_PRIVATE_KEY": all["DOKU_PRIVATE_KEY"]}, true,
+				"DOKU: DOKU_CLIENT_ID kept, DOKU_SECRET_KEY replaced, DOKU_PRIVATE_KEY kept, DOKU_QRIS_MERCHANT_ID removed, DOKU_QRIS_TERMINAL_ID removed"},
+			{lost, env{"DOKU_CLIENT_ID": "doku-client", "DOKU_SECRET_KEY": "doku-second", "DOKU_PRIVATE_KEY": all["DOKU_PRIVATE_KEY"], "XENDIT_SECRET_KEY": "xnd_development_first"}, true, "XENDIT: XENDIT_SECRET_KEY stored"},
+		} {
+			before, _, err := routes{pool}.auditLogs(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := start(t, step.key, step.in, step.replace); err != nil {
+				t.Fatal(err)
+			}
+			after, _, err := routes{pool}.auditLogs(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := ""
+			if len(after) > len(before) {
+				change := after[0].GetCredentials()
+				var parts []string
+				for _, c := range change.GetCredentials() {
+					parts = append(parts, c.GetName()+" "+strings.ToLower(strings.TrimPrefix(c.GetAction().String(), "CREDENTIAL_ACTION_")))
+				}
+				got = strings.TrimPrefix(change.GetProvider().String(), "PROVIDER_") + ": " + strings.Join(parts, ", ")
+				if after[0].GetAdminId() != "" {
+					t.Error("no admin did this")
+				}
+			}
+			if got != step.want {
+				t.Errorf("got %q, want %q", got, step.want)
+			}
+		}
+		var text string
+		if err := pool.QueryRow(t.Context(), `SELECT string_agg(entry::text, ' ') FROM audit_logs`).Scan(&text); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range all {
+			if strings.Contains(text, value) || strings.Contains(text, base64.StdEncoding.EncodeToString([]byte(value))) {
+				t.Errorf("the audit log has %s", name)
+			}
+		}
+		if strings.Contains(text, "second") {
+			t.Error("the audit log has a new value")
+		}
+	})
+
 	t.Run("the same credentials never look the same", func(t *testing.T) {
 		v, err := newVault(pool, key)
 		if err != nil {

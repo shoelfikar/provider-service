@@ -60,9 +60,13 @@ func (s *stored) list(_ context.Context, m commonv1.Method) (found []*providerv1
 	return found, s.err
 }
 
-func (s *stored) replace(_ context.Context, all []*providerv1.Route) error {
+func (s *stored) replace(_ context.Context, _ string, _ commonv1.Method, all []*providerv1.Route) error {
 	s.all = all
 	return s.err
+}
+
+func (s *stored) auditLogs(context.Context, *string) ([]*providerv1.AuditLog, bool, error) {
+	return nil, false, s.err
 }
 
 func TestSelectProvider(t *testing.T) {
