@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
 	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
@@ -42,6 +43,8 @@ func initialRoutes(orders map[commonv1.Method][]commonv1.Provider) (all []*provi
 const insertRoutes = `INSERT INTO method_routes (method, provider, position, payments, refunds)
 	SELECT * FROM unnest($1::text[], $2::text[], $3::int[], $4::boolean[], $5::boolean[])`
 
+func methodName(m commonv1.Method) string { return strings.TrimPrefix(m.String(), "METHOD_") }
+
 // columns returns the arguments of insertRoutes. Every writer takes the rows in
 // the same order, so that two of them never wait for each other.
 func columns(all []*providerv1.Route) []any {
@@ -52,7 +55,7 @@ func columns(all []*providerv1.Route) []any {
 	}
 	var rows []row
 	for i, r := range all {
-		rows = append(rows, row{strings.TrimPrefix(r.GetMethod().String(), "METHOD_"), strings.TrimPrefix(r.GetProvider().String(), "PROVIDER_"), i, r.GetPayments(), r.GetRefunds()})
+		rows = append(rows, row{methodName(r.GetMethod()), strings.TrimPrefix(r.GetProvider().String(), "PROVIDER_"), i, r.GetPayments(), r.GetRefunds()})
 	}
 	slices.SortFunc(rows, func(a, b row) int {
 		return cmp.Or(cmp.Compare(a.method, b.method), cmp.Compare(a.provider, b.provider))
@@ -75,11 +78,17 @@ func (s routes) seed(ctx context.Context, all []*providerv1.Route) error {
 
 // list returns the routes of one method, or of all with method 0.
 func (s routes) list(ctx context.Context, m commonv1.Method) ([]*providerv1.Route, error) {
+	return listRoutes(ctx, s.db, m)
+}
+
+func listRoutes(ctx context.Context, db interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, m commonv1.Method) ([]*providerv1.Route, error) {
 	name := ""
 	if m != 0 {
-		name = strings.TrimPrefix(m.String(), "METHOD_")
+		name = methodName(m)
 	}
-	rows, err := s.db.Query(ctx, `SELECT method, provider, payments, refunds FROM method_routes WHERE $1 IN ('', method) ORDER BY position`, name)
+	rows, err := db.Query(ctx, `SELECT method, provider, payments, refunds FROM method_routes WHERE $1 IN ('', method) ORDER BY position`, name)
 	if err != nil {
 		return nil, err
 	}
@@ -94,10 +103,27 @@ func (s routes) list(ctx context.Context, m commonv1.Method) ([]*providerv1.Rout
 	return all, err
 }
 
-func (s routes) replace(ctx context.Context, all []*providerv1.Route) error {
-	_, err := s.db.Exec(ctx, insertRoutes+` ON CONFLICT (method, provider) DO UPDATE
-		SET position = excluded.position, payments = excluded.payments, refunds = excluded.refunds`, columns(all)...)
-	return err
+// replace stores every route of one method, and who did it. An equal one changes
+// nothing, so it is not in the audit log.
+func (s routes) replace(ctx context.Context, adminID string, m commonv1.Method, all []*providerv1.Route) error {
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		// The next admin waits here, so the old values are what this one replaces.
+		if _, err := tx.Exec(ctx, `SELECT FROM method_routes WHERE method = $1 ORDER BY provider FOR UPDATE`, methodName(m)); err != nil {
+			return err
+		}
+		old, err := listRoutes(ctx, tx, m)
+		if err != nil {
+			return err
+		}
+		if slices.EqualFunc(old, all, func(a, b *providerv1.Route) bool { return proto.Equal(a, b) }) {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, insertRoutes+` ON CONFLICT (method, provider) DO UPDATE
+			SET position = excluded.position, payments = excluded.payments, refunds = excluded.refunds`, columns(all)...); err != nil {
+			return err
+		}
+		return audit(ctx, tx, &providerv1.AuditLog{AdminId: adminID, Change: &providerv1.AuditLog_Routes{Routes: &providerv1.RoutesChange{Method: m, Old: old, New: all}}})
+	})
 }
 
 // findRoutes reads the routes and adds what the database does not know.
@@ -148,7 +174,7 @@ func (s *service) UpdateRoutes(ctx context.Context, r *providerv1.UpdateRoutesRe
 	if len(all) != len(allProviders) {
 		return nil, status.Error(codes.InvalidArgument, "every provider must be there once")
 	}
-	if err := s.routes.replace(ctx, all); err != nil {
+	if err := s.routes.replace(ctx, r.GetAdminId(), m, all); err != nil {
 		slog.ErrorContext(ctx, "cannot store the provider settings", "err", err)
 		return nil, status.Error(codes.Aborted, "cannot store the provider settings")
 	}

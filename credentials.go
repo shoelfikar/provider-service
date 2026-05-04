@@ -15,6 +15,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	commonv1 "github.com/shoelfikar/payment-shared/gen/common/v1"
+	providerv1 "github.com/shoelfikar/payment-shared/gen/provider/v1"
 )
 
 // credentialNames has the variables of each provider, by its name in the
@@ -65,6 +68,35 @@ func (v *vault) open(provider string, sealed []byte) (map[string]string, error) 
 	return values, err
 }
 
+// credentialsChange tells what happened to each credential, but never its value. It
+// is nil if they are all the same. lost means that nobody can read the old ones.
+func credentialsChange(provider string, old, fresh map[string]string, lost bool) *providerv1.CredentialsChange {
+	change, same := &providerv1.CredentialsChange{Provider: commonv1.Provider(commonv1.Provider_value["PROVIDER_"+provider])}, true
+	for _, name := range credentialNames[provider] {
+		var action providerv1.CredentialAction
+		switch was, is := old[name], fresh[name]; {
+		case was == is && is == "":
+			continue
+		case was == is:
+			action = providerv1.CredentialAction_CREDENTIAL_ACTION_KEPT
+		case lost:
+			action = providerv1.CredentialAction_CREDENTIAL_ACTION_STORED
+		case was == "":
+			action = providerv1.CredentialAction_CREDENTIAL_ACTION_ADDED
+		case is == "":
+			action = providerv1.CredentialAction_CREDENTIAL_ACTION_REMOVED
+		default:
+			action = providerv1.CredentialAction_CREDENTIAL_ACTION_REPLACED
+		}
+		same = same && action == providerv1.CredentialAction_CREDENTIAL_ACTION_KEPT
+		change.Credentials = append(change.Credentials, &providerv1.CredentialChange{Name: name, Action: action})
+	}
+	if same {
+		return nil
+	}
+	return change
+}
+
 // adapters returns the providers that have credentials. A provider that is not in
 // the database yet gets those of env. After that, the database counts, and env
 // only replaces it with replace. Nothing is stored if a provider refuses its
@@ -89,14 +121,17 @@ func (v *vault) adapters(ctx context.Context, env func(string) string, replace b
 	if err != nil {
 		return nil, nil, err
 	}
+	// What the command replaces, for the audit log.
+	old, lost := map[string]map[string]string{}, map[string]bool{}
 	var provider string
 	var sealed []byte
 	if _, err := pgx.ForEachRow(rows, []any{&provider, &sealed}, func() error {
-		// What is replaced may be from a key that is lost.
+		values, err := v.open(provider, sealed)
 		if replace && fresh[provider] != nil {
+			// What is replaced may be from a key that is lost.
+			old[provider], lost[provider] = values, err != nil
 			return nil
 		}
-		values, err := v.open(provider, sealed)
 		if err != nil {
 			return err
 		}
@@ -127,6 +162,11 @@ func (v *vault) adapters(ctx context.Context, env func(string) string, replace b
 			if _, err := tx.Exec(ctx, `INSERT INTO provider_credentials (provider, sealed) VALUES ($1, $2)
 				ON CONFLICT (provider) DO UPDATE SET sealed = excluded.sealed, updated_at = now()`, provider, sealed); err != nil {
 				return err
+			}
+			if change := credentialsChange(provider, old[provider], fresh[provider], lost[provider]); change != nil {
+				if err := audit(ctx, tx, &providerv1.AuditLog{Change: &providerv1.AuditLog_Credentials{Credentials: change}}); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

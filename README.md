@@ -2,7 +2,7 @@
 
 Talks to Xendit, Midtrans, and DOKU for the Payment Orchestration Gateway. The service chooses the provider of a new attempt, creates and finds transactions, and sends refunds. To run the whole system, start at [payment-platform](https://github.com/shoelfikar/payment-platform).
 
-The service has a gRPC server on port 9090. It accepts calls with mTLS. `gateway-service` may only read and change the settings, and `payment-service` may call everything else.
+The service has a gRPC server on port 9090. It accepts calls with mTLS. `gateway-service` may only read and change the settings and read the audit log, and `payment-service` may call everything else.
 
 ## Providers and methods
 
@@ -62,6 +62,14 @@ The table `method_routes` has the order of the providers for each method, and on
 - A change counts at once, without a restart. If two admins change the same method, the last change counts.
 
 The settings apply only to new attempts and new refunds. Older attempts stay at their provider, so do not remove the credentials of a provider that still has open payments.
+
+### Audit log
+
+The table `audit_logs` has every change of the settings and of the stored credentials. The service writes each entry in the same transaction as the change.
+
+- A change of the settings has the ID of the admin, the old values, and the new values of the method.
+- A change of credentials has the name of each credential and what happened to it, but never a value. These entries have no admin, because the credentials change only on the server.
+- The values of the first start, and a change that stores the same values again, make no entry for the settings.
 
 The credentials of DOKU and of BI-SNAP do not show whether they are live. The sandbox addresses are therefore fixed in the code.
 

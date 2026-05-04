@@ -48,10 +48,11 @@ func TestCallers(t *testing.T) {
 		for name, info := range srv.GetServiceInfo() {
 			for _, m := range info.Methods {
 				want := codes.PermissionDenied
-				if service == "gateway-service" && strings.HasSuffix(m.Name, "Routes") {
-					want = map[string]codes.Code{"ListRoutes": codes.OK, "UpdateRoutes": codes.InvalidArgument}[m.Name]
+				settings := strings.HasSuffix(m.Name, "Routes") || m.Name == "ListAuditLogs"
+				if service == "gateway-service" && settings {
+					want = map[string]codes.Code{"ListRoutes": codes.OK, "UpdateRoutes": codes.InvalidArgument, "ListAuditLogs": codes.OK}[m.Name]
 				}
-				if service == "payment-service" && !strings.HasSuffix(m.Name, "Routes") {
+				if service == "payment-service" && !settings {
 					want = map[string]codes.Code{"SelectProvider": codes.InvalidArgument, "CreateTransaction": codes.OK, "FindTransactions": codes.InvalidArgument, "FindRefunds": codes.FailedPrecondition, "CreateRefund": codes.OK}[m.Name]
 				}
 				err := conn.Invoke(t.Context(), "/"+name+"/"+m.Name, &emptypb.Empty{}, &emptypb.Empty{})
